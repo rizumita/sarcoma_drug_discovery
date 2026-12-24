@@ -1,0 +1,82 @@
+# Sarcoma Drug Discovery Pipeline (Phase 1 - Clinical Priority Edition)
+
+DepMap および PRISM 公開オミクスデータセットを用い、ヒト肉腫（軟部肉腫・骨肉腫および主要サブタイプ）に特異的な以下2つを再現可能に探索・ランク付けする解析パイプラインです。
+
+1. **肉腫特異的治療標的遺伝子（脆弱性）**: 非肉腫固形がんに対する選択性が高く、共通必須遺伝子を除外した CRISPR Chronos 依存遺伝子。
+2. **ドラッグ・リポジショニング候補（承認済み既存薬最優先）**: FDA / 日本（PMDA）承認済みかつ撤退薬（`Withdrawn`）を除外した既存薬を中心に、標的裏付け（`target_match` + MoA 方向性）と臨床転用区分（国内承認済み適応外 / FDA承認・国内未承認 / 既知標準薬）で優先順位付け。
+
+詳細は [docs/sarcoma_drug_discovery_spec.md](docs/sarcoma_drug_discovery_spec.md) を参照してください。
+
+## セットアップ
+
+```bash
+uv sync
+```
+
+## データ配置（自動取得または手動配置）
+
+`config.yaml` の `data.files.*.url` に固定リリース URL を指定して実行するか、以下のファイルを `data/raw/` に手動配置してください。
+
+- `Model.csv`
+- `CRISPRGeneEffect.csv`
+- `CRISPRInferredCommonEssentials.csv`
+- `Repurposing_Public_24Q2_Extended_Primary_Data_Matrix.csv`
+- `Repurposing_Public_24Q2_Extended_Primary_Compound_List.csv`
+
+（任意）日本国内（PMDA）の承認情報を正確に照合するため、`data/reference/pmda_approved.csv` を配置できます。
+
+| カラム名 | 必須 | 説明 |
+| :--- | :---: | :--- |
+| `drug_name` | ○ | 一般名（塩除去・小文字正規化で照合） |
+| `inchikey` | △ | 構造識別子（最優先照合キー） |
+| `pmda_approved` | ○ | 日本国内での薬事承認有無 (`true`/`false`) |
+| `approved_indications` | △ | 国内承認適応症 |
+| `is_oncology` | △ | 他がん種適応の有無 |
+| `is_sarcoma_approved` | △ | 肉腫適応の有無 |
+| `route` | △ | 投与経路（外用・点眼等の警告補助） |
+
+## 実行コマンド
+
+一括実行:
+
+```bash
+uv run sarcoma-pipeline --config config.yaml
+```
+
+ステップ別実行（例: 手動配置済みデータに対して `preprocess` 以降を実行）:
+
+```bash
+uv run sarcoma-pipeline --config config.yaml --steps preprocess targets drugs report
+```
+
+強制再取得:
+
+```bash
+uv run sarcoma-pipeline --config config.yaml --steps fetch --force-fetch
+```
+
+利用可能な `--steps`: `fetch`, `preprocess`, `targets`, `drugs`, `report`
+
+## テスト
+
+```bash
+uv run pytest -v
+```
+
+## 主な出力 (`results/`)
+
+- `target_genes_{subtype_slug}.csv`: 全検定遺伝子の統計量・依存株数・`is_priority_target`
+- `drug_candidates_all_{subtype_slug}.csv`: 全薬剤候補（除外フラグ・承認情報・Tier 付き）
+- `drug_candidates_approved_{subtype_slug}.csv`: 承認済み有意候補（Tier 1 / 2a / 2b）
+- `volcano_targets_{subtype_slug}.png`, `volcano_drugs_{subtype_slug}.png`
+- `heatmap_targets.png`, `heatmap_drugs.png`
+- `report.md`: 臨床共有向けサマリーレポート（ポジティブコントロール確認・限界・引用情報含む）
+- `run_metadata.json`: 実行日時、`config.yaml` スナップショット、入力 SHA-256、除外件数、バージョン情報
+
+## 解析の限界（Phase 1）
+
+- 対照群は非肉腫固形がん細胞株であり、**正常臓器毒性は評価対象外**です。
+- 肝代謝プロドラッグ（イホスファミド、シクロホスファミド、ダカルバジン等）は 2D 培養で偽陰性となり得ます。
+- 免疫療法・腫瘍微小環境依存薬・併用療法はスコープ外です。
+- 臨床到達濃度（unbound Cmax）の自動照合および遺伝子発現量（TPM）フィルタは Phase 1 スコープ外です。
+- KEGG REST API（`enable_kegg_api`）は学術利用（非商用）限定のため既定で `false` です。

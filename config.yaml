@@ -1,0 +1,122 @@
+random_seed: 42
+
+data:
+  depmap_release: "DepMap Public 24Q4"
+  prism_release: "PRISM Repurposing Public 24Q2"
+  files:
+    model:
+      filename: "Model.csv"
+      url: null
+      required_columns:
+        - "ModelID"
+        - "OncotreeLineage"
+        - "OncotreePrimaryDisease"
+        - "OncotreeSubtype"
+      sha256: null
+    crispr_effect:
+      filename: "CRISPRGeneEffect.csv"
+      url: null
+      required_columns: []
+      sha256: null
+    common_essentials:
+      filename: "CRISPRInferredCommonEssentials.csv"
+      url: null
+      required_columns: []
+      sha256: null
+    prism_matrix:
+      filename: "Repurposing_Public_24Q2_Extended_Primary_Data_Matrix.csv"
+      url: null
+      matrix_orientation: "auto"
+      id_column: "ModelID"
+      sha256: null
+    prism_meta:
+      filename: "Repurposing_Public_24Q2_Extended_Primary_Compound_List.csv"
+      url: null
+      required_columns:
+        - "broad_id"
+        - "name"
+        - "moa"
+        - "target"
+      sha256: null
+    prism_secondary:
+      filename: null
+      url: null
+      sha256: null
+
+cohort:
+  sarcoma_lineages:
+    - "Soft Tissue"
+    - "Bone"
+  exclude_primary_diseases:
+    - "Non-Cancerous"
+  exclude_model_types: []
+  control_exclude_lineages:
+    - "Soft Tissue"
+    - "Bone"
+    - "Myeloid"
+    - "Lymphoid"
+    - "Fibroblast"
+    - "Normal"
+    - "Other"
+  subtype_split_diseases: []
+  min_samples_sarcoma: 5
+  min_samples_control: 20
+  deduplicate_by_patient: false
+
+statistics:
+  primary_test: "welch_t"
+  fdr_method: "fdr_bh"
+  fdr_threshold: 0.05
+  api_lookup_fdr_threshold: 0.1
+  exploratory_p_threshold: 0.05
+  effect_size_method: "welch_cohens_d"
+  crispr:
+    sarcoma_mean_max: -0.5
+    control_mean_min: -0.3
+    mean_diff_max: -0.2
+    dependent_score_threshold: -0.5
+    min_dependent_lines: 2
+  prism:
+    mean_diff_max: -0.5
+    control_median_min: -1.5
+
+approval:
+  reference_csv: "data/reference/pmda_approved.csv"
+  enable_chembl_api: true
+  enable_kegg_api: false
+  api_timeout_seconds: 10
+  api_rate_limit_sleep_seconds: 0.2
+  cache_path: "data/cache/drug_approval_cache.json"
+  cache_ttl_days: 30
+  non_systemic_keywords:
+    - "topical"
+    - "ophthalmic"
+    - "antiseptic"
+    - "disinfectant"
+    - "dental"
+
+positive_controls:
+  known_sarcoma_drugs:
+    - "doxorubicin"
+    - "pazopanib"
+    - "trabectedin"
+    - "eribulin"
+    - "gemcitabine"
+    - "docetaxel"
+  known_drivers_by_subtype:
+    ewing_sarcoma:
+      - "FLI1"
+      - "EWSR1"
+    rhabdomyosarcoma:
+      - "MYOD1"
+      - "PAX3"
+      - "FOXO1"
+    liposarcoma:
+      - "MDM2"
+      - "CDK4"
+
+report:
+  top_approved_n: 20
+  top_targets_n: 20
+  top_phase23_n: 10
+  heatmap_top_n: 20

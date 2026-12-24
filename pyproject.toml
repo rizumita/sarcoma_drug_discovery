@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sarcoma-drug-discovery"
+version = "0.1.0"
+description = "DepMap & PRISM pipeline for sarcoma-specific therapeutic targets and clinical-priority drug repurposing"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pandas>=2.1",
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "statsmodels>=0.14",
+    "matplotlib>=3.8",
+    "seaborn>=0.13",
+    "requests>=2.31",
+    "pydantic>=2.0",
+    "pyyaml>=6.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+sarcoma-pipeline = "sarcoma_drug_discovery.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sarcoma_drug_discovery"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra"

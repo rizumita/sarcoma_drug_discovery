@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+
+# Virtual environment
+.venv/
+
+# Pipeline data and outputs
+data/raw/
+data/cache/
+data/processed/
+results/
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

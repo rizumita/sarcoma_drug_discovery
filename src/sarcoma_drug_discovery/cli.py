@@ -1,0 +1,119 @@
+"""CLI entry point and end-to-end pipeline orchestrator."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+from pathlib import Path
+from typing import Any, Sequence
+
+from sarcoma_drug_discovery.analyze_drugs import run_analyze_drugs
+from sarcoma_drug_discovery.analyze_targets import run_analyze_targets
+from sarcoma_drug_discovery.config import PipelineConfig, load_config
+from sarcoma_drug_discovery.fetch_data import fetch_all_data
+from sarcoma_drug_discovery.generate_report import run_generate_report
+from sarcoma_drug_discovery.preprocess import run_preprocess
+
+ALL_STEPS = ("fetch", "preprocess", "targets", "drugs", "report")
+
+logger = logging.getLogger(__name__)
+
+
+def run_pipeline(
+    config: PipelineConfig,
+    base_dir: Path,
+    *,
+    steps: Sequence[str] = ALL_STEPS,
+    force_fetch: bool = False,
+    session: Any = None,
+) -> dict[str, Any]:
+    """Execute selected pipeline steps in order."""
+    base_dir = Path(base_dir).resolve()
+    invalid = [s for s in steps if s not in ALL_STEPS]
+    if invalid:
+        raise ValueError(f"Unknown pipeline steps: {invalid}. Valid steps: {ALL_STEPS}")
+
+    outputs: dict[str, Any] = {}
+    target_audit: dict[str, dict[str, int]] | None = None
+    drug_audit: dict[str, dict[str, int]] | None = None
+
+    for step in ALL_STEPS:
+        if step not in steps:
+            continue
+        logger.info("=== Running step: %s ===", step)
+        if step == "fetch":
+            outputs["fetch"] = fetch_all_data(config, base_dir, force=force_fetch)
+        elif step == "preprocess":
+            outputs["preprocess"] = run_preprocess(config, base_dir)
+        elif step == "targets":
+            target_audit = run_analyze_targets(config, base_dir)
+            outputs["targets"] = target_audit
+        elif step == "drugs":
+            drug_audit = run_analyze_drugs(config, base_dir, session=session)
+            outputs["drugs"] = drug_audit
+        elif step == "report":
+            outputs["report"] = run_generate_report(
+                config,
+                base_dir,
+                target_audit=target_audit,
+                drug_audit=drug_audit,
+            )
+
+    return outputs
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="sarcoma-pipeline",
+        description="Sarcoma drug discovery & clinical-priority drug repurposing pipeline (Phase 1).",
+    )
+    parser.add_argument(
+        "--config",
+        default="config.yaml",
+        help="Path to YAML configuration file (default: config.yaml).",
+    )
+    parser.add_argument(
+        "--base-dir",
+        default=".",
+        help="Project base directory containing data/ and results/ (default: .).",
+    )
+    parser.add_argument(
+        "--steps",
+        nargs="+",
+        choices=ALL_STEPS,
+        default=list(ALL_STEPS),
+        help="Pipeline steps to execute in order.",
+    )
+    parser.add_argument(
+        "--force-fetch",
+        action="store_true",
+        help="Re-download raw data files even if they already exist locally.",
+    )
+    parser.add_argument(
+        "--log-level",
+        default="INFO",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        help="Logging verbosity (default: INFO).",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    logging.basicConfig(
+        level=getattr(logging, args.log_level),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    config = load_config(args.config)
+    run_pipeline(
+        config,
+        Path(args.base_dir),
+        steps=args.steps,
+        force_fetch=args.force_fetch,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

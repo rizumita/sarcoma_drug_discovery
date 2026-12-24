@@ -1,0 +1,711 @@
+"""Step 5: Visualization, clinical-ready Markdown report, and provenance metadata."""
+
+from __future__ import annotations
+
+import json
+import logging
+import platform
+import sys
+from datetime import datetime, timezone
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
+from typing import Any
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
+
+from sarcoma_drug_discovery.analyze_drugs import FDR_FLOOR
+from sarcoma_drug_discovery.config import PipelineConfig
+from sarcoma_drug_discovery.preprocess import normalize_drug_name
+
+logger = logging.getLogger(__name__)
+
+
+def _neg_log10_fdr(series: pd.Series) -> pd.Series:
+    vals = pd.to_numeric(series, errors="coerce").fillna(1.0).clip(lower=FDR_FLOOR, upper=1.0)
+    return -np.log10(vals)
+
+
+def _safe_save_empty_plot(out_path: Path, title: str, message: str) -> None:
+    fig, ax = plt.subplots(figsize=(7, 4.5))
+    ax.text(0.5, 0.5, message, ha="center", va="center", fontsize=11, color="#555555")
+    ax.set_title(title)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+
+
+def plot_drug_volcano(
+    df: pd.DataFrame,
+    out_path: Path,
+    *,
+    subtype_label: str,
+    fdr_threshold: float,
+    effect_threshold: float,
+    max_labels: int = 12,
+) -> None:
+    """Plot PRISM drug volcano highlighting Tier 1 / 2a / 2b approved drugs."""
+    title = f"Drug Sensitivity Volcano — {subtype_label}"
+    if df.empty:
+        _safe_save_empty_plot(out_path, title, "No drug candidates passed sample-size filters.")
+        return
+
+    plot_df = df.copy()
+    plot_df["_x"] = pd.to_numeric(plot_df["mean_diff"], errors="coerce")
+    plot_df["_y"] = _neg_log10_fdr(plot_df["fdr"])
+    plot_df = plot_df.dropna(subset=["_x", "_y"])
+    if plot_df.empty:
+        _safe_save_empty_plot(out_path, title, "No finite drug statistics available.")
+        return
+
+    fig, ax = plt.subplots(figsize=(8.5, 6))
+    tier_styles = [
+        ("Unranked", "#b0b0b0", 18, 0.45, "Other / Non-sig"),
+        ("Tier 4", "#8c9eff", 26, 0.70, "Tier 4 (Phase 1 / Preclinical)"),
+        ("Tier 3", "#f5a623", 36, 0.85, "Tier 3 (Phase 2 / 3)"),
+        ("Tier 2b", "#2ca02c", 48, 0.90, "Tier 2b (Approved - Other)"),
+        ("Tier 2a", "#1f77b4", 58, 0.95, "Tier 2a (Approved - PMDA / Oncology)"),
+        ("Tier 1", "#d62728", 76, 1.00, "Tier 1 (Approved + Target Match)"),
+    ]
+    for tier, color, size, alpha, label in tier_styles:
+        sub = plot_df[plot_df["tier"] == tier]
+        if sub.empty:
+            continue
+        ax.scatter(
+            sub["_x"],
+            sub["_y"],
+            c=color,
+            s=size,
+            alpha=alpha,
+            edgecolors="white" if tier != "Unranked" else "none",
+            linewidths=0.4,
+            label=f"{label} (n={len(sub)})",
+        )
+
+    ax.axhline(-np.log10(max(fdr_threshold, FDR_FLOOR)), color="#666666", ls="--", lw=0.9)
+    ax.axvline(effect_threshold, color="#666666", ls="--", lw=0.9)
+
+    # Annotate top approved hits first, then Tier 3.
+    label_candidates = plot_df[plot_df["tier"].isin(["Tier 1", "Tier 2a", "Tier 2b", "Tier 3"])].head(
+        max_labels
+    )
+    for _, row in label_candidates.iterrows():
+        ax.annotate(
+            str(row.get("drug_name", "")),
+            xy=(row["_x"], row["_y"]),
+            xytext=(4, 4),
+            textcoords="offset points",
+            fontsize=7.5,
+            color="#222222",
+        )
+
+    ax.set_xlabel("Mean Difference (Sarcoma - Control) [lower = more sensitive]")
+    ax.set_ylabel("-log10(FDR) [clipped at 1e-300]")
+    ax.set_title(title)
+    ax.legend(loc="upper right", fontsize=8, frameon=True)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+
+
+def plot_target_volcano(
+    df: pd.DataFrame,
+    out_path: Path,
+    *,
+    subtype_label: str,
+    fdr_threshold: float,
+    effect_threshold: float,
+    max_labels: int = 12,
+) -> None:
+    """Plot CRISPR target gene volcano highlighting priority sarcoma vulnerabilities."""
+    title = f"CRISPR Target Volcano — {subtype_label}"
+    if df.empty:
+        _safe_save_empty_plot(out_path, title, "No genes passed sample-size filters.")
+        return
+
+    plot_df = df.copy()
+    plot_df["_x"] = pd.to_numeric(plot_df["mean_diff"], errors="coerce")
+    plot_df["_y"] = _neg_log10_fdr(plot_df["fdr"])
+    plot_df = plot_df.dropna(subset=["_x", "_y"])
+    if plot_df.empty:
+        _safe_save_empty_plot(out_path, title, "No finite target statistics available.")
+        return
+
+    fig, ax = plt.subplots(figsize=(8.5, 6))
+    is_pri = plot_df["is_priority_target"].astype(bool)
+    non_pri = plot_df[~is_pri]
+    pri = plot_df[is_pri]
+
+    if not non_pri.empty:
+        ax.scatter(non_pri["_x"], non_pri["_y"], c="#b0b0b0", s=18, alpha=0.45, label=f"Other (n={len(non_pri)})")
+    if not pri.empty:
+        ax.scatter(
+            pri["_x"],
+            pri["_y"],
+            c="#d62728",
+            s=52,
+            alpha=0.95,
+            edgecolors="white",
+            linewidths=0.4,
+            label=f"Priority Target (n={len(pri)})",
+        )
+
+    ax.axhline(-np.log10(max(fdr_threshold, FDR_FLOOR)), color="#666666", ls="--", lw=0.9)
+    ax.axvline(effect_threshold, color="#666666", ls="--", lw=0.9)
+
+    for _, row in pri.head(max_labels).iterrows():
+        ax.annotate(
+            str(row.get("gene_symbol", "")),
+            xy=(row["_x"], row["_y"]),
+            xytext=(4, 4),
+            textcoords="offset points",
+            fontsize=7.5,
+            color="#222222",
+        )
+
+    ax.set_xlabel("Mean Difference (Sarcoma - Control) [lower = more lethal]")
+    ax.set_ylabel("-log10(FDR) [clipped at 1e-300]")
+    ax.set_title(title)
+    ax.legend(loc="upper right", fontsize=8, frameon=True)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+
+
+def plot_subtype_heatmap(
+    subtype_dfs: dict[str, pd.DataFrame],
+    *,
+    key_col: str,
+    label_col: str,
+    priority_mask_fn: Any,
+    top_n: int,
+    out_path: Path,
+    title: str,
+) -> None:
+    """Plot mean_diff heatmap across subtypes for top N genes or approved drugs."""
+    if not subtype_dfs:
+        _safe_save_empty_plot(out_path, title, "No subtype data available.")
+        return
+
+    # Select top items from pan_sarcoma if present, otherwise union across subtypes.
+    primary_df = subtype_dfs.get("pan_sarcoma")
+    selected_keys: list[str] = []
+    key_to_label: dict[str, str] = {}
+
+    if primary_df is not None and not primary_df.empty:
+        sel = primary_df[priority_mask_fn(primary_df)].head(top_n)
+        for _, row in sel.iterrows():
+            k = str(row[key_col])
+            if k not in key_to_label:
+                selected_keys.append(k)
+                key_to_label[k] = str(row[label_col])
+
+    if not selected_keys:
+        # Fallback: take top items across all subtypes by FDR / mean_diff.
+        combined = pd.concat([d for d in subtype_dfs.values() if not d.empty], ignore_index=True) if any(
+            not d.empty for d in subtype_dfs.values()
+        ) else pd.DataFrame()
+        if combined.empty:
+            _safe_save_empty_plot(out_path, title, "No significant candidates available for heatmap.")
+            return
+        sel = combined[priority_mask_fn(combined)].head(top_n)
+        if sel.empty:
+            _safe_save_empty_plot(out_path, title, "No significant candidates (0 hits).")
+            return
+        for _, row in sel.iterrows():
+            k = str(row[key_col])
+            if k not in key_to_label:
+                selected_keys.append(k)
+                key_to_label[k] = str(row[label_col])
+
+    cols = sorted(subtype_dfs.keys(), key=lambda s: (0 if s == "pan_sarcoma" else 1, s))
+    mat = pd.DataFrame(index=[key_to_label[k] for k in selected_keys], columns=cols, dtype=float)
+    for slug in cols:
+        df = subtype_dfs[slug]
+        if df.empty:
+            continue
+        lookup = df.drop_duplicates(subset=[key_col]).set_index(key_col)["mean_diff"]
+        for k in selected_keys:
+            if k in lookup.index:
+                mat.loc[key_to_label[k], slug] = float(lookup.loc[k])
+
+    if mat.isna().all().all():
+        _safe_save_empty_plot(out_path, title, "No numeric values available for heatmap.")
+        return
+
+    fig_h = max(4.0, 0.35 * len(mat) + 2.0)
+    fig_w = max(6.5, 1.4 * len(cols) + 2.5)
+    fig, ax = plt.subplots(figsize=(fig_w, fig_h))
+    sns.heatmap(
+        mat,
+        cmap="RdBu_r",
+        center=0.0,
+        annot=len(mat) <= 25 and len(cols) <= 8,
+        fmt=".2f",
+        linewidths=0.4,
+        cbar_kws={"label": "Mean Diff (Sarcoma - Control)"},
+        ax=ax,
+    )
+    ax.set_title(title)
+    ax.set_xlabel("Subtype")
+    ax.set_ylabel("")
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+
+
+def _fmt_float(val: object, digits: int = 3) -> str:
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return "NA"
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return "NA"
+    if not np.isfinite(v):
+        return str(v)
+    if abs(v) < 0.001 and v != 0.0:
+        return f"{v:.2e}"
+    return f"{v:.{digits}f}"
+
+
+def _md_escape(text: object) -> str:
+    s = "" if text is None or (isinstance(text, float) and np.isnan(text)) else str(text)
+    if s.lower() == "nan":
+        s = ""
+    return s.replace("|", "\\|").replace("\n", " ").strip()
+
+
+def _markdown_table(headers: list[str], rows: list[list[str]]) -> str:
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join(["---"] * len(headers)) + " |",
+    ]
+    for r in rows:
+        lines.append("| " + " | ".join(r) + " |")
+    return "\n".join(lines)
+
+
+def _build_drug_table(df: pd.DataFrame) -> str:
+    headers = [
+        "薬剤名",
+        "Tier",
+        "転用区分",
+        "FDA",
+        "PMDA",
+        "適応症",
+        "標的遺伝子",
+        "一致標的",
+        "総標的数",
+        "MoA",
+        "方向性整合",
+        "非全身性警告",
+        "mean_diff",
+        "Cohen's d",
+        "FDR",
+    ]
+    rows: list[list[str]] = []
+    for _, r in df.iterrows():
+        ind = r.get("approved_indications") or r.get("indication") or ""
+        rows.append(
+            [
+                _md_escape(r.get("drug_name", "")),
+                _md_escape(r.get("tier", "")),
+                _md_escape(r.get("clinical_repurposing_status", "")),
+                "○" if bool(r.get("fda_approved", False)) else "－",
+                "○" if bool(r.get("pmda_approved", False)) else "－",
+                _md_escape(ind),
+                _md_escape(r.get("target", "")),
+                _md_escape(r.get("matched_targets", "")),
+                str(int(r.get("n_targets", 0))) if pd.notna(r.get("n_targets")) else "0",
+                _md_escape(r.get("moa", "")),
+                _md_escape(r.get("moa_direction_status", "")),
+                "⚠" if bool(r.get("is_topical_or_non_systemic", False)) else "－",
+                _fmt_float(r.get("mean_diff")),
+                _fmt_float(r.get("cohens_d")),
+                _fmt_float(r.get("fdr")),
+            ]
+        )
+    return _markdown_table(headers, rows)
+
+
+def _build_target_table(df: pd.DataFrame) -> str:
+    headers = [
+        "遺伝子",
+        "肉腫平均",
+        "対照平均",
+        "mean_diff",
+        "median_diff",
+        "Cohen's d",
+        "FDR",
+        "MWU FDR",
+        "依存株数",
+        "依存割合",
+        "優先標的",
+    ]
+    rows: list[list[str]] = []
+    for _, r in df.iterrows():
+        rows.append(
+            [
+                _md_escape(r.get("gene_symbol", "")),
+                _fmt_float(r.get("sarcoma_mean")),
+                _fmt_float(r.get("control_mean")),
+                _fmt_float(r.get("mean_diff")),
+                _fmt_float(r.get("median_diff")),
+                _fmt_float(r.get("cohens_d")),
+                _fmt_float(r.get("fdr")),
+                _fmt_float(r.get("mwu_fdr")),
+                str(int(r.get("n_dependent", 0))) if pd.notna(r.get("n_dependent")) else "0",
+                _fmt_float(r.get("fraction_dependent"), digits=2),
+                "○" if bool(r.get("is_priority_target", False)) else "－",
+            ]
+        )
+    return _markdown_table(headers, rows)
+
+
+def _package_versions() -> dict[str, str]:
+    pkgs = [
+        "sarcoma-drug-discovery",
+        "pandas",
+        "numpy",
+        "scipy",
+        "statsmodels",
+        "matplotlib",
+        "seaborn",
+        "requests",
+        "pydantic",
+        "PyYAML",
+    ]
+    versions: dict[str, str] = {"python": sys.version.split()[0], "platform": platform.platform()}
+    for pkg in pkgs:
+        try:
+            versions[pkg] = version(pkg)
+        except PackageNotFoundError:
+            versions[pkg] = "not-installed"
+    return versions
+
+
+def _build_positive_control_section(
+    config: PipelineConfig,
+    drug_dfs: dict[str, pd.DataFrame],
+    target_dfs: dict[str, pd.DataFrame],
+) -> str:
+    lines: list[str] = []
+    primary_drug_df = drug_dfs.get("pan_sarcoma")
+    if primary_drug_df is None and drug_dfs:
+        primary_drug_df = next(iter(drug_dfs.values()))
+
+    lines.append("### 2.1 既知の肉腫標準薬（2D培養評価対象）")
+    if primary_drug_df is not None and not primary_drug_df.empty:
+        drug_rows: list[list[str]] = []
+        norm_col = primary_drug_df["drug_name"].map(normalize_drug_name)
+        for drug in config.positive_controls.known_sarcoma_drugs:
+            d_norm = normalize_drug_name(drug)
+            match = primary_drug_df[norm_col == d_norm]
+            if match.empty:
+                drug_rows.append([_md_escape(drug), "未検出", "－", "－", "－", "－"])
+            else:
+                r = match.iloc[0]
+                rank_idx = int(match.index[0]) + 1
+                drug_rows.append(
+                    [
+                        _md_escape(drug),
+                        f"{rank_idx} / {len(primary_drug_df)}",
+                        _md_escape(r.get("tier", "")),
+                        _fmt_float(r.get("mean_diff")),
+                        _fmt_float(r.get("fdr")),
+                        "⚠汎毒性" if bool(r.get("is_pan_toxic", False)) else "通常",
+                    ]
+                )
+        lines.append(_markdown_table(["標準薬", "順位", "Tier", "mean_diff", "FDR", "注記"], drug_rows))
+    else:
+        lines.append("PRISM 結果が存在しないため確認できません。")
+
+    lines.append("")
+    lines.append(
+        "> 注: イホスファミド・シクロホスファミド・ダカルバジン等の肝 CYP 代謝プロドラッグは 2D 培養では偽陰性となるため、本表の解釈には注意が必要です。"
+    )
+    lines.append("")
+    lines.append("### 2.2 既知のサブタイプ特異的ドライバー／依存遺伝子")
+    driver_rows: list[list[str]] = []
+    for sub_key, genes in config.positive_controls.known_drivers_by_subtype.items():
+        # Look up exact slug or substring match in available subtype target tables.
+        t_df = target_dfs.get(sub_key)
+        used_slug = sub_key
+        if t_df is None:
+            for slug, cand in target_dfs.items():
+                if sub_key in slug:
+                    t_df = cand
+                    used_slug = slug
+                    break
+        if t_df is None or t_df.empty:
+            for g in genes:
+                driver_rows.append([sub_key, g, "対象外/不足", "－", "－", "－"])
+            continue
+        for g in genes:
+            m = t_df[t_df["gene_symbol"].astype(str).str.upper() == g.upper()]
+            if m.empty:
+                driver_rows.append([used_slug, g, "未検出/除外", "－", "－", "－"])
+            else:
+                r = m.iloc[0]
+                driver_rows.append(
+                    [
+                        used_slug,
+                        g,
+                        f"{int(m.index[0]) + 1} / {len(t_df)}",
+                        _fmt_float(r.get("mean_diff")),
+                        _fmt_float(r.get("fdr")),
+                        "○" if bool(r.get("is_priority_target", False)) else "－",
+                    ]
+                )
+    if driver_rows:
+        lines.append(_markdown_table(["サブタイプ", "遺伝子", "順位", "mean_diff", "FDR", "優先標的"], driver_rows))
+    else:
+        lines.append("登録されたドライバー遺伝子はありません。")
+    return "\n".join(lines)
+
+
+def run_generate_report(
+    config: PipelineConfig,
+    base_dir: Path,
+    *,
+    target_audit: dict[str, dict[str, int]] | None = None,
+    drug_audit: dict[str, dict[str, int]] | None = None,
+) -> dict[str, Path]:
+    """Generate plots, results/report.md, and results/run_metadata.json."""
+    proc_dir = base_dir / "data" / "processed"
+    results_dir = base_dir / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+
+    summary = json.loads((proc_dir / "preprocess_summary.json").read_text(encoding="utf-8"))
+    cohorts = summary["cohorts"]
+    crispr_subtypes = cohorts["crispr"]["subtypes"]
+    prism_subtypes = cohorts["prism"]["subtypes"]
+
+    target_dfs: dict[str, pd.DataFrame] = {}
+    for slug in crispr_subtypes:
+        p = results_dir / f"target_genes_{slug}.csv"
+        if p.exists():
+            target_dfs[slug] = pd.read_csv(p)
+
+    drug_dfs: dict[str, pd.DataFrame] = {}
+    approved_dfs: dict[str, pd.DataFrame] = {}
+    for slug in prism_subtypes:
+        p_all = results_dir / f"drug_candidates_all_{slug}.csv"
+        p_app = results_dir / f"drug_candidates_approved_{slug}.csv"
+        if p_all.exists():
+            drug_dfs[slug] = pd.read_csv(p_all)
+        if p_app.exists():
+            approved_dfs[slug] = pd.read_csv(p_app)
+
+    generated: dict[str, Path] = {}
+
+    # 1. Volcano plots per subtype.
+    for slug, df in target_dfs.items():
+        label = crispr_subtypes[slug]["label"]
+        out_p = results_dir / f"volcano_targets_{slug}.png"
+        plot_target_volcano(
+            df,
+            out_p,
+            subtype_label=label,
+            fdr_threshold=config.statistics.fdr_threshold,
+            effect_threshold=config.statistics.crispr.mean_diff_max,
+        )
+        generated[f"volcano_targets_{slug}"] = out_p
+
+    for slug, df in drug_dfs.items():
+        label = prism_subtypes[slug]["label"]
+        out_p = results_dir / f"volcano_drugs_{slug}.png"
+        plot_drug_volcano(
+            df,
+            out_p,
+            subtype_label=label,
+            fdr_threshold=config.statistics.fdr_threshold,
+            effect_threshold=config.statistics.prism.mean_diff_max,
+        )
+        generated[f"volcano_drugs_{slug}"] = out_p
+
+    # 2. Subtype heatmaps (targets & approved drugs).
+    hm_targets = results_dir / "heatmap_targets.png"
+    plot_subtype_heatmap(
+        target_dfs,
+        key_col="gene_symbol",
+        label_col="gene_symbol",
+        priority_mask_fn=lambda d: d["is_priority_target"].astype(bool) if "is_priority_target" in d.columns else pd.Series(False, index=d.index),
+        top_n=config.report.heatmap_top_n,
+        out_path=hm_targets,
+        title=f"Top {config.report.heatmap_top_n} Sarcoma-Specific CRISPR Targets (Mean Diff)",
+    )
+    generated["heatmap_targets"] = hm_targets
+
+    hm_drugs = results_dir / "heatmap_drugs.png"
+    plot_subtype_heatmap(
+        drug_dfs,
+        key_col="compound_key",
+        label_col="drug_name",
+        priority_mask_fn=lambda d: d["tier"].isin(["Tier 1", "Tier 2a", "Tier 2b"]) if "tier" in d.columns else pd.Series(False, index=d.index),
+        top_n=config.report.heatmap_top_n,
+        out_path=hm_drugs,
+        title=f"Top {config.report.heatmap_top_n} Approved Drug Candidates (Mean Diff)",
+    )
+    generated["heatmap_drugs"] = hm_drugs
+
+    # 3. Markdown report (7 sections).
+    now_iso = datetime.now(timezone.utc).isoformat()
+    primary_slug = "pan_sarcoma" if "pan_sarcoma" in drug_dfs else (next(iter(drug_dfs.keys()), "pan_sarcoma"))
+    primary_drug_df = drug_dfs.get(primary_slug, pd.DataFrame())
+    primary_app_df = approved_dfs.get(primary_slug, pd.DataFrame())
+    primary_target_slug = "pan_sarcoma" if "pan_sarcoma" in target_dfs else (next(iter(target_dfs.keys()), "pan_sarcoma"))
+    primary_target_df = target_dfs.get(primary_target_slug, pd.DataFrame())
+
+    report_lines: list[str] = [
+        "# 肉腫（Sarcoma）創薬標的・承認済み既存薬探索レポート（Phase 1）",
+        "",
+        f"- 実行日時 (UTC): `{now_iso}`",
+        f"- DepMap リリース: `{config.data.depmap_release}`",
+        f"- PRISM リリース: `{config.data.prism_release}`",
+        f"- 主要表示コホート: `{primary_slug}`（対照群: 非肉腫固形がん）",
+        "",
+        "## 1. エグゼクティブサマリー（承認済み既存薬 Top 20）",
+        "",
+    ]
+
+    if not primary_app_df.empty:
+        report_lines.append(_build_drug_table(primary_app_df.head(config.report.top_approved_n)))
+    else:
+        report_lines.append(
+            f"有意基準（FDR < {config.statistics.fdr_threshold}, mean_diff <= {config.statistics.prism.mean_diff_max}）を満たす承認済み既存薬は **0 件** でした。"
+        )
+        if not primary_drug_df.empty and "is_exploratory_approved" in primary_drug_df.columns:
+            expl = primary_drug_df[primary_drug_df["is_exploratory_approved"].astype(bool)].sort_values(
+                by=["p_value", "mean_diff"], ascending=[True, True]
+            )
+            if not expl.empty:
+                report_lines.extend(
+                    [
+                        "",
+                        f"### 参考：探索的承認薬候補（FDR 未達・名目 p < {config.statistics.exploratory_p_threshold}）",
+                        "",
+                        "> ⚠ 以下の候補は多重検定補正（FDR）を満たしていません。仮説生成の参考情報として扱ってください。",
+                        "",
+                        _build_drug_table(expl.head(config.report.top_approved_n)),
+                    ]
+                )
+
+    report_lines.extend(
+        [
+            "",
+            "## 2. ポジティブコントロール妥当性確認",
+            "",
+            _build_positive_control_section(config, drug_dfs, target_dfs),
+            "",
+            f"## 3. 肉腫特異的標的遺伝子 Top {config.report.top_targets_n}",
+            "",
+        ]
+    )
+
+    if not primary_target_df.empty:
+        report_lines.append(_build_target_table(primary_target_df.head(config.report.top_targets_n)))
+    else:
+        report_lines.append("CRISPR 標的遺伝子データがありません。")
+
+    report_lines.extend(
+        [
+            "",
+            f"## 4. 臨床試験中（Phase 2/3）有望候補 Top {config.report.top_phase23_n}",
+            "",
+        ]
+    )
+    if not primary_drug_df.empty and "tier" in primary_drug_df.columns:
+        tier3 = primary_drug_df[primary_drug_df["tier"] == "Tier 3"].head(config.report.top_phase23_n)
+        if not tier3.empty:
+            report_lines.append(_build_drug_table(tier3))
+        else:
+            report_lines.append("有意基準を満たす Tier 3（Phase 2/3）候補は 0 件です。")
+    else:
+        report_lines.append("PRISM 薬剤データがありません。")
+
+    # Section 5: Subtype highlights, sample sizes, stats config, confounders.
+    report_lines.extend(["", "## 5. サブタイプ別ハイライト・サンプル数・統計条件", ""])
+    sample_rows: list[list[str]] = []
+    all_slugs = sorted(set(crispr_subtypes.keys()) | set(prism_subtypes.keys()), key=lambda s: (0 if s == "pan_sarcoma" else 1, s))
+    for slug in all_slugs:
+        c_n = crispr_subtypes.get(slug, {}).get("n_sarcoma", "除外/なし")
+        p_n = prism_subtypes.get(slug, {}).get("n_sarcoma", "除外/なし")
+        n_pri_t = int(target_dfs[slug]["is_priority_target"].sum()) if slug in target_dfs and not target_dfs[slug].empty else 0
+        n_app_d = len(approved_dfs[slug]) if slug in approved_dfs else 0
+        sample_rows.append([slug, str(c_n), str(p_n), str(n_pri_t), str(n_app_d)])
+
+    report_lines.append(
+        _markdown_table(
+            ["サブタイプ (slug)", "CRISPR n", "PRISM n", "優先標的数", "承認有意薬数"],
+            sample_rows,
+        )
+    )
+    prism_agg = summary.get("prism_aggregation", {})
+    report_lines.extend(
+        [
+            "",
+            f"- 対照群（非肉腫固形がん）株数: CRISPR `n = {cohorts['crispr']['n_control']}`, PRISM `n = {cohorts['prism']['n_control']}`",
+            f"- 非がん株・指定除外件数: `{cohorts['excluded_non_cancer_or_type']}`",
+            f"- 同一 `PatientID` 重複株数（肉腫群）: CRISPR `{cohorts['crispr']['patient_duplicates_sarcoma']}`, PRISM `{cohorts['prism']['patient_duplicates_sarcoma']}`（重複除去設定: `{cohorts['deduplicate_by_patient']}`）",
+            f"- 共通必須遺伝子数（FDR 計算前除外リスト）: `{summary.get('common_essentials_count', 0)}`",
+            f"- PRISM 化合物重複集約: `{prism_agg.get('n_prism_features_before', 0)}` → `{prism_agg.get('n_prism_compounds_after', 0)}`（集約 `{prism_agg.get('n_prism_duplicates_collapsed', 0)}` 件）",
+            f"- 主検定: Welch の t 検定 + Benjamini-Hochberg FDR（`fdr < {config.statistics.fdr_threshold}`）、補助検定: Mann-Whitney U 検定",
+            f"- 効果量符号規約: `mean_diff = mean(Sarcoma) - mean(Control)`（負が肉腫特異的高致死性／高感受性）、Cohen's d は Welch 型",
+            f"- CRISPR 優先標的閾値: `sarcoma_mean < {config.statistics.crispr.sarcoma_mean_max}`, `control_mean >= {config.statistics.crispr.control_mean_min}`, `mean_diff <= {config.statistics.crispr.mean_diff_max}`, `median_diff < 0`, `n_dependent >= {config.statistics.crispr.min_dependent_lines}`",
+            f"- PRISM 閾値: `mean_diff <= {config.statistics.prism.mean_diff_max}`, `control_median >= {config.statistics.prism.control_median_min}`（未満は汎毒性 `is_pan_toxic = True`）",
+            "",
+            "> **交絡因子の注記**: 細胞増殖速度（倍加時間）、培養形態（`GrowthPattern`: 接着/懸濁）、患者年齢層（小児・AYA系 vs 成人）は Phase 1 では統計的に調整されていません。",
+            "",
+            "## 6. 解析の限界（Limitations）と Phase 2 推奨事項",
+            "",
+            "- **正常臓器毒性の未評価**: 対照群は非肉腫固形がん細胞株であり、心筋・骨髄・肝・腎・神経などの正常組織毒性は別途評価が必要です。",
+            "- **2D 単剤培養による偽陰性**: 肝 CYP 代謝が必要なプロドラッグ（イホスファミド、シクロホスファミド、ダカルバジン等）は PRISM 2D 培養では検出されにくい。",
+            "- **腫瘍微小環境・免疫応答・併用療法の非対象**: 免疫チェックポイント阻害薬、血管新生阻害薬の微小環境依存作用、併用療法はスコープ外。",
+            "- **臨床到達濃度（unbound Cmax）の未自動照合**: ウェット検証前に Secondary screen の IC50/AUC と臨床遊離血中濃度（unbound Cmax）の比較確認が必須。",
+            "- **Phase 2 推奨事項**: DepMap 発現量データ（`OmicsExpressionProteinCodingGenesTPMLogp1.csv`）による非発現遺伝子除外、PRISM Secondary screen（用量反応 AUC/IC50）統合、Cmax 照合、および増殖速度補正。",
+            "",
+            "## 7. データソース・ライセンス・引用情報",
+            "",
+            f"- **DepMap**: {config.data.depmap_release}（Tsherniak et al., *Cell* 2017; Meyers et al., *Nature Genetics* 2017; Dempster et al., *Genome Biology* 2021）",
+            f"- **PRISM Repurposing**: {config.data.prism_release}（Corsello et al., *Nature Cancer* 2020）",
+            f"- **ChEMBL API**: 有効=`{config.approval.enable_chembl_api}`（照合実行日: `{now_iso}`）",
+            f"- **KEGG DRUG API**: 有効=`{config.approval.enable_kegg_api}`（学術利用・非商用限定ライセンス）",
+            "",
+        ]
+    )
+
+    report_path = results_dir / "report.md"
+    report_path.write_text("\n".join(report_lines), encoding="utf-8")
+    generated["report"] = report_path
+
+    # 4. Provenance metadata JSON.
+    run_metadata: dict[str, Any] = {
+        "generated_at": now_iso,
+        "config_snapshot": config.model_dump(mode="json"),
+        "input_hashes": summary.get("input_hashes", {}),
+        "exclusion_summary": {
+            "excluded_non_cancer_or_type": cohorts.get("excluded_non_cancer_or_type", 0),
+            "common_essentials_count": summary.get("common_essentials_count", 0),
+            "prism_aggregation": prism_agg,
+            "target_audit": target_audit or {},
+            "drug_audit": drug_audit or {},
+        },
+        "versions": _package_versions(),
+        "generated_files": {k: str(v.name) for k, v in generated.items()},
+    }
+    metadata_path = results_dir / "run_metadata.json"
+    metadata_path.write_text(
+        json.dumps(run_metadata, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    generated["run_metadata"] = metadata_path
+    logger.info("Report complete: %s, metadata: %s", report_path, metadata_path)
+    return generated
