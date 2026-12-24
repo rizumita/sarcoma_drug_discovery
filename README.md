@@ -1,11 +1,20 @@
 # Sarcoma Drug Discovery Pipeline (Clinical Priority Edition — Phase 1 + Phase 2)
 
+> [!IMPORTANT]
+> **重要な位置づけ・免責（Research Use Only / Disclaimer）**
+>
+> - 本リポジトリは、公開の 2D がん細胞株データセット（DepMap Public 24Q4、PRISM Repurposing Public 24Q2、PRISM Secondary 19Q4、臨床 PK 文献参照値）を用いて再現可能な探索を行う**研究用仮説生成パイプライン**です。
+> - 本ツールおよびその出力は**医療助言・診療推奨ではなく、臨床効果や正常臓器安全性を証明するものではありません**。実際の診断・治療・服薬判断には絶対に使用しないでください。
+> - 既知の肉腫関連薬（例: メルファラン、トポテカン、タラゾパリブ等）が上位に再同定される結果はパイプラインの**陽性対照（妥当性確認）**であり、比較的未開拓な研究仮説（例: ユーイング肉腫に対するトリフルリジン／ロンサーフ、汎肉腫の `GPX4`/セレノシステイン軸、横紋筋肉腫の `EMC2`/`MMGT1`）とは明確に区別して解釈します。
+>
+> *Disclaimer (EN): This repository provides a reproducible computational pipeline for research hypothesis generation using public 2D cell-line omics and drug-screening datasets. It does not constitute medical advice, clinical guidance, or proof of clinical efficacy/safety. Re-identifying established sarcoma drugs serves as positive-control validation and is distinguished from underexplored research hypotheses.*
+
 DepMap および PRISM 公開オミクスデータセットを用い、ヒト肉腫（軟部肉腫・骨肉腫および主要サブタイプ）に特異的な以下2つを再現可能に探索・ランク付けする解析パイプラインです。
 
 1. **肉腫特異的治療標的遺伝子（脆弱性）**: 非肉腫固形がんに対する選択性が高く、共通必須遺伝子を除外した CRISPR Chronos 依存遺伝子。
 2. **ドラッグ・リポジショニング候補（承認済み既存薬最優先）**: FDA / 日本（PMDA）承認済みかつ撤退薬（`Withdrawn`）を除外した既存薬を中心に、標的裏付け（`target_match` + MoA 方向性）と臨床転用区分（国内承認済み適応外 / FDA承認・国内未承認 / 既知標準薬）で優先順位付け。
 
-詳細は [docs/sarcoma_drug_discovery_spec.md](docs/sarcoma_drug_discovery_spec.md) を参照してください。
+実データ解析のA4 1枚サマリーは [docs/executive_summary_ja.md](docs/executive_summary_ja.md)、設計・仕様の詳細は [docs/sarcoma_drug_discovery_spec.md](docs/sarcoma_drug_discovery_spec.md) を参照してください。
 
 ## セットアップ
 
@@ -88,10 +97,20 @@ uv run pytest -v
 - `report.md`: 臨床共有向けサマリーレポート（ポジティブコントロール確認・限界・引用情報含む）
 - `run_metadata.json`: 実行日時、`config.yaml` スナップショット、入力 SHA-256、除外件数、バージョン情報
 
-## 解析の限界（Phase 1）
+## 解析の限界（Limitations）
 
 - 対照群は非肉腫固形がん細胞株であり、**正常臓器毒性は評価対象外**です。
 - 肝代謝プロドラッグ（イホスファミド、シクロホスファミド、ダカルバジン等）は 2D 培養で偽陰性となり得ます。
 - 免疫療法・腫瘍微小環境依存薬・併用療法はスコープ外です。
 - 臨床 PK 評価はピーク遊離濃度（`unbound Cmax / IC50`）ベースであり、曝露動態（AUC・半減期・腫瘍内集積）および正常臓器毒性は自動評価対象外です（mRNA 発現検証は `biomarkers`、ピーク PK 照合は `pk` で実装済み）。
 - KEGG REST API（`enable_kegg_api`）は学術利用（非商用）限定のため既定で `false` です。
+
+## ライセンス・データ出典（License & Data Attribution）
+
+- **本リポジトリのソースコード**: MIT License（[LICENSE](LICENSE)）
+- **外部公開データセット（元データの利用規約に従います）**:
+  - **DepMap Public 24Q4**（Tsherniak et al., *Cell* 2017; Meyers et al., *Nature Genetics* 2017; Dempster et al., *Genome Biology* 2021）
+  - **PRISM Repurposing Public 24Q2 / Secondary 19Q4**（Corsello et al., *Nature Cancer* 2020）
+  - **臨床 PK 参照値**: Liston & Davis (*Clin Cancer Res* 2017, `PMC5511563`) および FDA 添付文書・臨床薬理レビュー
+  - **KEGG DRUG REST API**（`sarcoma-build-pmda-ref` / `enable_kegg_api`、既定 `false`）: 学術利用（非商用）限定ライセンス。生成物・再配布時は元データの利用規約を確認してください。
+- **解析結果の1ページ概要**: [docs/executive_summary_ja.md](docs/executive_summary_ja.md)

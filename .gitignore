@@ -21,6 +21,9 @@ data/reference/clinical_pk_cmax.csv
 data/reference/pk_reference_metadata.json
 results/
 
+# Local outreach / personal drafts (do not commit to public repo)
+outreach/
+
 # OS / Editor
 .DS_Store
 .vscode/
