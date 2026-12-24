@@ -319,7 +319,7 @@ def _format_indication(val: object, *, max_items: int = 3) -> str:
     return _md_escape(", ".join(parts))
 
 
-def _fmt_ic50(val: object, max_dose_uM: float = 10.0) -> str:
+def _fmt_ic50(val: object, min_dose_uM: float = 0.00061, max_dose_uM: float = 10.0) -> str:
     if val is None or (isinstance(val, float) and np.isnan(val)):
         return "未測定"
     try:
@@ -330,6 +330,8 @@ def _fmt_ic50(val: object, max_dose_uM: float = 10.0) -> str:
         return "未測定"
     if v >= max_dose_uM:
         return f">{max_dose_uM:g}"
+    if v <= min_dose_uM:
+        return f"<={min_dose_uM:.4f}"
     if v < 0.01:
         return f"{v:.3f}"
     return f"{v:.2f}"
@@ -355,7 +357,7 @@ def _build_drug_table(df: pd.DataFrame) -> str:
         "FDR",
     ]
     if has_sec:
-        headers.extend(["Sec AUC差", "Sec IC50(µM)", "IC50選択性", "用量反応検証"])
+        headers.extend(["Sec AUC差", "Sec IC50(µM)", "IC50選択性", "Sec R²", "用量反応検証"])
     rows: list[list[str]] = []
     for _, r in df.iterrows():
         ind = r.get("approved_indications") or r.get("indication") or ""
@@ -378,7 +380,7 @@ def _build_drug_table(df: pd.DataFrame) -> str:
         ]
         if has_sec:
             if pd.isna(r.get("sec_n_sarcoma")):
-                row_cells.extend(["未測定", "未測定", "－", "未測定"])
+                row_cells.extend(["未測定", "未測定", "－", "－", "未測定"])
             else:
                 val_flag = r.get("sec_validated")
                 val_str = "✓" if (pd.notna(val_flag) and bool(val_flag)) else "－"
@@ -389,6 +391,7 @@ def _build_drug_table(df: pd.DataFrame) -> str:
                         _fmt_float(r.get("sec_auc_diff")),
                         _fmt_ic50(r.get("sec_ic50_sarcoma_median_uM")),
                         fold_str,
+                        _fmt_float(r.get("sec_sarcoma_median_r2"), digits=2),
                         val_str,
                     ]
                 )
@@ -642,8 +645,13 @@ def run_generate_report(
     primary_target_slug = "pan_sarcoma" if "pan_sarcoma" in target_dfs else (next(iter(target_dfs.keys()), "pan_sarcoma"))
     primary_target_df = target_dfs.get(primary_target_slug, pd.DataFrame())
 
+    report_title = (
+        "# 肉腫（Sarcoma）創薬標的・承認済み既存薬探索レポート（Phase 1 + Secondary 用量反応検証）"
+        if secondary_audit.get("subtypes")
+        else "# 肉腫（Sarcoma）創薬標的・承認済み既存薬探索レポート（Phase 1）"
+    )
     report_lines: list[str] = [
-        "# 肉腫（Sarcoma）創薬標的・承認済み既存薬探索レポート（Phase 1）",
+        report_title,
         "",
         f"- 実行日時 (UTC): `{now_iso}`",
         f"- DepMap リリース: `{config.data.depmap_release}`",
@@ -828,13 +836,17 @@ def run_generate_report(
 
     sec_section_lines: list[str] = []
     if secondary_audit.get("subtypes"):
+        min_s_sec = secondary_audit.get("min_samples_sarcoma", config.statistics.secondary.min_samples_sarcoma)
         sec_rows: list[list[str]] = []
         for s_slug, s_meta in secondary_audit["subtypes"].items():
+            n_val = s_meta.get("sec_n_sarcoma", 0)
+            n_display = f"{n_val} (<{min_s_sec} 除外)" if s_meta.get("sec_below_min_samples") else str(n_val)
             sec_rows.append(
                 [
                     s_slug,
-                    str(s_meta.get("sec_n_sarcoma", 0)),
+                    n_display,
                     str(s_meta.get("sec_compounds_tested", 0)),
+                    str(s_meta.get("sec_fdr_validated_total", 0)),
                     f"{s_meta.get('primary_approved_covered', 0)} / {s_meta.get('primary_approved_total', 0)}",
                     str(s_meta.get("primary_approved_validated", 0)),
                     str(s_meta.get("primary_approved_sub_uM", 0)),
@@ -844,14 +856,65 @@ def run_generate_report(
             "",
             "### PRISM Secondary Screen（8点用量反応曲線 AUC / IC50）検証サマリー",
             "",
-            f"- 優先スクリーン: `{secondary_audit.get('prefer_screen_id', 'MTS010')}` / 上限濃度（右側打ち切り）: `{secondary_audit.get('max_dose_uM', 10.0)} µM`",
-            "",
-            _markdown_table(
-                ["サブタイプ", "Secondary n", "評価薬剤数", "Primary承認薬カバー", "用量反応検証 ✓", "IC50 < 1 µM"],
-                sec_rows,
+            (
+                f"- 優先スクリーン: `{secondary_audit.get('prefer_screen_id', 'MTS010')}` / "
+                f"IC50 打ち切り範囲: `[{secondary_audit.get('min_dose_uM', 0.00061)}, {secondary_audit.get('max_dose_uM', 10.0)}] µM` / "
+                f"AUC クリップ上限: `{secondary_audit.get('max_auc_clip', 1.5)}` / "
+                f"直交検証基準: `AUC差 <= {secondary_audit.get('min_auc_diff_max', -0.1)}`, `p < {config.statistics.exploratory_p_threshold}`, `R² >= {secondary_audit.get('min_median_r2', 0.3)}`, `IC50 < {secondary_audit.get('max_dose_uM', 10.0)} µM`"
             ),
             "",
+            _markdown_table(
+                ["サブタイプ", "Secondary n", "評価薬剤数", "全薬FDR検証", "Primary承認薬カバー", "直交検証 ✓", "IC50 < 1 µM"],
+                sec_rows,
+            ),
         ]
+        # Detailed validation table for covered Primary approved hits.
+        detail_rows: list[list[str]] = []
+        for s_slug in sorted(approved_dfs.keys(), key=lambda x: (0 if x == "pan_sarcoma" else 1, x)):
+            a_df = approved_dfs[s_slug]
+            if a_df.empty or "sec_ic50_sarcoma_median_uM" not in a_df.columns:
+                continue
+            for _, r in a_df.iterrows():
+                if pd.isna(r.get("sec_n_sarcoma")):
+                    continue
+                fold_v = r.get("sec_ic50_fold_selectivity")
+                fold_str = f"{float(fold_v):.1f}x" if pd.notna(fold_v) and np.isfinite(float(fold_v)) else "－"
+                val_str = "✓" if (pd.notna(r.get("sec_validated")) and bool(r.get("sec_validated"))) else "－"
+                detail_rows.append(
+                    [
+                        s_slug,
+                        _md_escape(r.get("drug_name", "")),
+                        str(int(r["sec_n_sarcoma"])),
+                        _md_escape(r.get("sec_screens_used", "")),
+                        _fmt_float(r.get("sec_auc_diff")),
+                        _fmt_float(r.get("sec_auc_mwu_p")),
+                        _fmt_ic50(r.get("sec_ic50_sarcoma_median_uM")),
+                        _fmt_ic50(r.get("sec_ic50_control_median_uM")),
+                        fold_str,
+                        _fmt_float(r.get("sec_sarcoma_median_r2"), digits=2),
+                        _md_escape(r.get("sec_potency_tier", "")),
+                        val_str,
+                    ]
+                )
+        if detail_rows:
+            sec_section_lines.extend(
+                [
+                    "",
+                    "#### Primary 承認済み候補の Secondary 用量反応詳細",
+                    "",
+                    _markdown_table(
+                        ["サブタイプ", "薬剤名", "Sec n", "スクリーン", "Sec AUC差", "MWU p", "Sec IC50", "対照IC50", "選択性", "Sec R²", "力価区分", "検証"],
+                        detail_rows,
+                    ),
+                ]
+            )
+        sec_section_lines.extend(
+            [
+                "",
+                "> **バッチ混在の注記**: `MTS010`（再測定）が存在する細胞株は `MTS010` を優先し、存在しない細胞株は `HTS002`/`MTS006` を使用するため、同一薬剤内で複数スクリーンが混在する場合があります。",
+                "",
+            ]
+        )
 
     sec_citation_line = (
         f"- **PRISM Secondary Screen**: PRISM Repurposing 19Q4 Secondary (`{secondary_audit['filename']}`, "

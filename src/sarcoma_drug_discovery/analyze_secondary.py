@@ -37,12 +37,14 @@ _SEC_REQUIRED_COLS = [
 _SEC_MERGE_COLS = [
     "sec_n_sarcoma",
     "sec_n_control",
+    "sec_screens_used",
     "sec_auc_sarcoma_mean",
     "sec_auc_control_mean",
     "sec_auc_sarcoma_median",
     "sec_auc_control_median",
     "sec_auc_diff",
     "sec_auc_p_value",
+    "sec_auc_mwu_p",
     "sec_auc_fdr",
     "sec_ic50_sarcoma_median_uM",
     "sec_ic50_control_median_uM",
@@ -52,6 +54,7 @@ _SEC_MERGE_COLS = [
     "sec_sarcoma_median_r2",
     "sec_potency_tier",
     "sec_validated",
+    "sec_fdr_validated",
 ]
 
 
@@ -65,8 +68,13 @@ def _classify_potency_tier(ic50_median_uM: float, max_dose_uM: float) -> str:
     return f"Low (1-{max_dose_uM:g} uM)"
 
 
+def _merge_screens(series: pd.Series) -> str:
+    vals = sorted({str(v).strip() for v in series.dropna() if str(v).strip()})
+    return "+".join(vals)
+
+
 def load_secondary_dose_response(path: Path, config: PipelineConfig) -> pd.DataFrame:
-    """Load, QC-filter, right-censor IC50, and MTS010-prioritize PRISM Secondary curves."""
+    """Load, QC-filter, clip AUC, left/right-censor IC50, and MTS010-prioritize curves."""
     sec_cfg = config.statistics.secondary
     header = pd.read_csv(path, nrows=0).columns.tolist()
     usecols = [c for c in [*_SEC_REQUIRED_COLS, "passed_str_profiling"] if c in header]
@@ -80,6 +88,7 @@ def load_secondary_dose_response(path: Path, config: PipelineConfig) -> pd.DataF
                 "broad_core_id",
                 "drug_name",
                 "depmap_id",
+                "screen_id",
                 "auc",
                 "ic50_censored_uM",
                 "is_ic50_reached",
@@ -110,23 +119,28 @@ def load_secondary_dose_response(path: Path, config: PipelineConfig) -> pd.DataF
         else:
             df[col] = np.nan
 
+    # Clip extreme AUC outliers (> max_auc_clip) to prevent skewing Welch t-tests.
+    auc_clipped_count = int((df["auc"] > sec_cfg.max_auc_clip).sum())
+    df["auc"] = df["auc"].clip(lower=0.0, upper=sec_cfg.max_auc_clip)
+
     df["drug_name_norm"] = df["name"].map(normalize_drug_name)
     df["canon_name"] = df["name"].map(canonicalize_match_name)
     df["broad_core_id"] = df["broad_id"].map(extract_broad_core_id)
-    # Fall back to broad_core_id / broad_id when name is missing.
     empty_canon = df["canon_name"] == ""
     if empty_canon.any():
         df.loc[empty_canon, "canon_name"] = df.loc[empty_canon, "broad_core_id"].where(
             df.loc[empty_canon, "broad_core_id"] != "", df.loc[empty_canon, "broad_id"]
         )
 
-    # Right-censor IC50 at max_dose_uM so resistant curves are NOT silently dropped.
+    # Left- and right-censor IC50 within [min_dose_uM, max_dose_uM].
+    min_d = float(sec_cfg.min_dose_uM)
     max_d = float(sec_cfg.max_dose_uM)
     ic50_raw = df["ic50"].to_numpy(dtype=np.float64, copy=False)
     lower_lim = df["lower_limit"].to_numpy(dtype=np.float64, copy=False)
     auc_vals = df["auc"].to_numpy(dtype=np.float64, copy=False)
 
-    reached = np.isfinite(ic50_raw) & (ic50_raw > 0.0) & (ic50_raw <= max_d)
+    below_min = np.isfinite(ic50_raw) & (ic50_raw > 0.0) & (ic50_raw < min_d)
+    in_range = np.isfinite(ic50_raw) & (ic50_raw >= min_d) & (ic50_raw <= max_d)
     over_max = np.isfinite(ic50_raw) & (ic50_raw > max_d)
     resistant_na = (~np.isfinite(ic50_raw)) & (
         (np.isfinite(lower_lim) & (lower_lim >= 0.5))
@@ -134,11 +148,12 @@ def load_secondary_dose_response(path: Path, config: PipelineConfig) -> pd.DataF
     )
 
     ic50_censored = np.full(len(df), np.nan, dtype=np.float64)
-    ic50_censored[reached] = ic50_raw[reached]
+    ic50_censored[below_min] = min_d
+    ic50_censored[in_range] = ic50_raw[in_range]
     ic50_censored[over_max | resistant_na] = max_d
 
     df["ic50_censored_uM"] = ic50_censored
-    df["is_ic50_reached"] = reached
+    df["is_ic50_reached"] = below_min | in_range
 
     # Prefer technical redo screen (default: MTS010) per compound x cell line.
     prefer_id = sec_cfg.prefer_screen_id.strip().upper()
@@ -153,6 +168,7 @@ def load_secondary_dose_response(path: Path, config: PipelineConfig) -> pd.DataF
             drug_name_norm=("drug_name_norm", "first"),
             broad_core_id=("broad_core_id", "first"),
             drug_name=("name", "first"),
+            screen_id=("screen_id", _merge_screens),
             auc=("auc", "median"),
             ic50_censored_uM=("ic50_censored_uM", "median"),
             is_ic50_reached=("is_ic50_reached", "any"),
@@ -160,9 +176,11 @@ def load_secondary_dose_response(path: Path, config: PipelineConfig) -> pd.DataF
         )
     )
     logger.info(
-        "Loaded PRISM Secondary: %d curves collapsed (prefer=%s, unique_drugs=%d, unique_models=%d)",
+        "Loaded PRISM Secondary: %d curves collapsed (prefer=%s, auc_clipped=%d, left_censored=%d, unique_drugs=%d, unique_models=%d)",
         len(collapsed),
         sec_cfg.prefer_screen_id,
+        auc_clipped_count,
+        int(below_min.sum()),
         collapsed["canon_name"].nunique(),
         collapsed["depmap_id"].nunique(),
     )
@@ -212,20 +230,25 @@ def build_secondary_cohorts(
     groups = _build_subtype_groups(sarc_df, config)
     min_s = config.statistics.secondary.min_samples_sarcoma
     valid_subtypes: dict[str, dict[str, Any]] = {}
+    dropped_subtypes: dict[str, dict[str, Any]] = {}
     for slug, info in groups.items():
         ids = info["model_ids"]
+        entry = {
+            "label": info["label"],
+            "model_ids": ids,
+            "n_sarcoma": len(ids),
+        }
         if len(ids) >= min_s:
-            valid_subtypes[slug] = {
-                "label": info["label"],
-                "model_ids": ids,
-                "n_sarcoma": len(ids),
-            }
+            valid_subtypes[slug] = entry
+        else:
+            dropped_subtypes[slug] = entry
 
     return {
         "control_ids": sorted(ctrl_df["ModelID"].tolist()),
         "n_control": int(len(ctrl_df)),
         "n_sarcoma_total": int(len(sarc_df)),
         "subtypes": valid_subtypes,
+        "dropped_subtypes": dropped_subtypes,
     }
 
 
@@ -235,7 +258,7 @@ def summarize_secondary_for_subtype(
     control_ids: list[str],
     config: PipelineConfig,
 ) -> pd.DataFrame:
-    """Compute AUC differential stats & right-censored IC50 potency metrics per compound."""
+    """Compute AUC differential stats, MWU p-value, R2 quality, and censored IC50 potency."""
     out_cols = ["canon_name", "broad_core_id", "drug_name", *_SEC_MERGE_COLS]
     if sec_df.empty:
         return pd.DataFrame(columns=out_cols)
@@ -268,12 +291,25 @@ def summarize_secondary_for_subtype(
         c_auc_med = float(np.median(c_auc))
         auc_diff = s_auc_mean - c_auc_mean
 
-        if np.std(s_auc, ddof=1) == 0.0 and np.std(c_auc, ddof=1) == 0.0:
-            p_val = 1.0 if auc_diff == 0.0 else 0.0
+        s_std = float(np.std(s_auc, ddof=1))
+        c_std = float(np.std(c_auc, ddof=1))
+        # Guard near-constant arrays to avoid SciPy catastrophic cancellation RuntimeWarning.
+        if np.isclose(s_std, 0.0, atol=1e-12) and np.isclose(c_std, 0.0, atol=1e-12):
+            p_val = 1.0 if np.isclose(auc_diff, 0.0, atol=1e-12) else 0.0
         else:
             _, p_raw = stats.ttest_ind(s_auc, c_auc, equal_var=False)
             p_val = float(p_raw) if np.isfinite(p_raw) else 1.0
-        p_vals.append(min(max(p_val, 0.0), 1.0))
+        p_val = min(max(p_val, 0.0), 1.0)
+        p_vals.append(p_val)
+
+        if np.isclose(s_std, 0.0, atol=1e-12) and np.isclose(c_std, 0.0, atol=1e-12) and np.isclose(auc_diff, 0.0, atol=1e-12):
+            mwu_p = 1.0
+        else:
+            try:
+                _, mwu_raw = stats.mannwhitneyu(s_auc, c_auc, alternative="two-sided")
+                mwu_p = float(mwu_raw) if np.isfinite(mwu_raw) else 1.0
+            except ValueError:
+                mwu_p = 1.0
 
         s_ic50 = s_grp["ic50_censored_uM"].dropna().to_numpy(dtype=np.float64)
         c_ic50 = c_grp["ic50_censored_uM"].dropna().to_numpy(dtype=np.float64)
@@ -293,12 +329,24 @@ def summarize_secondary_for_subtype(
         s_r2_arr = s_grp["r2"].dropna().to_numpy(dtype=np.float64)
         s_r2_med = float(np.median(s_r2_arr)) if s_r2_arr.size > 0 else np.nan
 
+        screens_used = ""
+        if "screen_id" in s_grp.columns:
+            tokens: set[str] = set()
+            for entry in s_grp["screen_id"].dropna().astype(str):
+                for tok in entry.split("+"):
+                    t = tok.strip()
+                    if t:
+                        tokens.add(t)
+            screens_used = "+".join(sorted(tokens))
+
         potency = _classify_potency_tier(s_ic50_med, sec_cfg.max_dose_uM)
         validated = bool(
-            auc_diff < 0.0
+            auc_diff <= sec_cfg.min_auc_diff_max
             and p_val < config.statistics.exploratory_p_threshold
             and np.isfinite(s_ic50_med)
             and s_ic50_med < sec_cfg.max_dose_uM
+            and np.isfinite(s_r2_med)
+            and s_r2_med >= sec_cfg.min_median_r2
         )
 
         rows.append(
@@ -308,12 +356,14 @@ def summarize_secondary_for_subtype(
                 "drug_name": str(grp["drug_name"].iloc[0]),
                 "sec_n_sarcoma": n_s,
                 "sec_n_control": n_c,
+                "sec_screens_used": screens_used,
                 "sec_auc_sarcoma_mean": s_auc_mean,
                 "sec_auc_control_mean": c_auc_mean,
                 "sec_auc_sarcoma_median": s_auc_med,
                 "sec_auc_control_median": c_auc_med,
                 "sec_auc_diff": auc_diff,
-                "sec_auc_p_value": p_vals[-1],
+                "sec_auc_p_value": p_val,
+                "sec_auc_mwu_p": mwu_p,
                 "sec_auc_fdr": 1.0,
                 "sec_ic50_sarcoma_median_uM": s_ic50_med,
                 "sec_ic50_control_median_uM": c_ic50_med,
@@ -323,6 +373,7 @@ def summarize_secondary_for_subtype(
                 "sec_sarcoma_median_r2": s_r2_med,
                 "sec_potency_tier": potency,
                 "sec_validated": validated,
+                "sec_fdr_validated": False,
             }
         )
 
@@ -332,11 +383,20 @@ def summarize_secondary_for_subtype(
     _, fdrs, _, _ = multipletests(p_vals, method=config.statistics.fdr_method)
     for row, q in zip(rows, fdrs):
         row["sec_auc_fdr"] = float(q)
+        row["sec_fdr_validated"] = bool(
+            row["sec_validated"] and float(q) < config.statistics.fdr_threshold
+        )
 
     res = pd.DataFrame(rows, columns=out_cols)
     res = res.sort_values(
-        by=["sec_validated", "sec_auc_fdr", "sec_ic50_sarcoma_median_uM", "canon_name"],
-        ascending=[False, True, True, True],
+        by=[
+            "sec_fdr_validated",
+            "sec_validated",
+            "sec_auc_fdr",
+            "sec_ic50_sarcoma_median_uM",
+            "canon_name",
+        ],
+        ascending=[False, False, True, True, True],
         na_position="last",
     ).reset_index(drop=True)
     return res
@@ -352,7 +412,11 @@ def enrich_primary_with_secondary(
     ).copy()
     if clean_primary.empty or sec_summary_df.empty:
         for col in _SEC_MERGE_COLS:
-            clean_primary[col] = np.nan if col not in {"sec_potency_tier", "sec_validated"} else ""
+            clean_primary[col] = (
+                np.nan
+                if col not in {"sec_potency_tier", "sec_screens_used", "sec_validated", "sec_fdr_validated"}
+                else ""
+            )
         return clean_primary
 
     by_name: dict[str, pd.Series] = {}
@@ -377,7 +441,9 @@ def enrich_primary_with_secondary(
         else:
             empty_rec: dict[str, Any] = {col: np.nan for col in _SEC_MERGE_COLS}
             empty_rec["sec_potency_tier"] = ""
+            empty_rec["sec_screens_used"] = ""
             empty_rec["sec_validated"] = np.nan
+            empty_rec["sec_fdr_validated"] = np.nan
             matched_records.append(empty_rec)
 
     sec_block = pd.DataFrame(matched_records, index=clean_primary.index)
@@ -403,7 +469,6 @@ def run_analyze_secondary(config: PipelineConfig, base_dir: Path) -> dict[str, A
     sec_df = load_secondary_dose_response(sec_path, config)
     cohorts = build_secondary_cohorts(model_df, set(sec_df["depmap_id"].unique()), config)
 
-    # Determine target subtype slugs from existing Primary CSVs (fallback to Secondary valid subtypes).
     target_slugs: list[str] = []
     for p in sorted(results_dir.glob("drug_candidates_all_*.csv")):
         slug = p.stem.replace("drug_candidates_all_", "", 1)
@@ -411,12 +476,18 @@ def run_analyze_secondary(config: PipelineConfig, base_dir: Path) -> dict[str, A
     if not target_slugs:
         target_slugs = list(cohorts["subtypes"].keys())
 
+    dropped = cohorts.get("dropped_subtypes", {})
     subtype_audit: dict[str, dict[str, Any]] = {}
     for slug in target_slugs:
         sub_info = cohorts["subtypes"].get(slug)
+        below_min = False
         if sub_info is None:
             sec_summary = pd.DataFrame(columns=["canon_name", "broad_core_id", "drug_name", *_SEC_MERGE_COLS])
-            n_sarc = 0
+            if slug in dropped:
+                n_sarc = int(dropped[slug]["n_sarcoma"])
+                below_min = True
+            else:
+                n_sarc = 0
         else:
             sec_summary = summarize_secondary_for_subtype(
                 sec_df,
@@ -450,30 +521,38 @@ def run_analyze_secondary(config: PipelineConfig, base_dir: Path) -> dict[str, A
 
         subtype_audit[slug] = {
             "sec_n_sarcoma": n_sarc,
+            "sec_below_min_samples": below_min,
             "sec_n_control": cohorts["n_control"],
             "sec_compounds_tested": int(len(sec_summary)),
             "sec_validated_total": int(sec_summary["sec_validated"].sum()) if not sec_summary.empty else 0,
+            "sec_fdr_validated_total": int(sec_summary["sec_fdr_validated"].sum()) if not sec_summary.empty else 0,
             "primary_approved_total": n_app_total,
             "primary_approved_covered": n_app_covered,
             "primary_approved_validated": n_app_validated,
             "primary_approved_sub_uM": n_app_sub_uM,
         }
         logger.info(
-            "Secondary [%s]: n_sarc=%d, tested=%d, primary_app_covered=%d/%d, validated=%d, <1uM=%d",
+            "Secondary [%s]: n_sarc=%d (below_min=%s), tested=%d, primary_app_covered=%d/%d, validated=%d, fdr_validated_total=%d",
             slug,
             n_sarc,
+            below_min,
             len(sec_summary),
             n_app_covered,
             n_app_total,
             n_app_validated,
-            n_app_sub_uM,
+            subtype_audit[slug]["sec_fdr_validated_total"],
         )
 
     audit_payload = {
         "filename": sec_filename,
         "sha256": compute_sha256(sec_path),
         "prefer_screen_id": config.statistics.secondary.prefer_screen_id,
+        "min_dose_uM": config.statistics.secondary.min_dose_uM,
         "max_dose_uM": config.statistics.secondary.max_dose_uM,
+        "max_auc_clip": config.statistics.secondary.max_auc_clip,
+        "min_median_r2": config.statistics.secondary.min_median_r2,
+        "min_auc_diff_max": config.statistics.secondary.min_auc_diff_max,
+        "min_samples_sarcoma": config.statistics.secondary.min_samples_sarcoma,
         "n_collapsed_curves": int(len(sec_df)),
         "n_unique_drugs": int(sec_df["canon_name"].nunique()) if not sec_df.empty else 0,
         "n_unique_models": int(sec_df["depmap_id"].nunique()) if not sec_df.empty else 0,

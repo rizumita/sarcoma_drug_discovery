@@ -99,7 +99,11 @@ statistics:
     control_median_min: -1.5
   secondary:
     prefer_screen_id: "MTS010"
+    min_dose_uM: 0.00061
     max_dose_uM: 10.0
+    max_auc_clip: 1.5
+    min_median_r2: 0.3
+    min_auc_diff_max: -0.1
     potent_ic50_threshold_uM: 1.0
     min_samples_sarcoma: 3
     min_samples_control: 10

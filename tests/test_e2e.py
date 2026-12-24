@@ -129,3 +129,58 @@ def test_e2e_separate_step_runs_populate_audits_and_common_essential_reason(mock
     assert "CDK4" in sec3
     assert "MDM2" in sec3
     assert "KLF5" not in sec3
+
+
+def test_e2e_with_secondary_step_updates_csv_and_report(mock_workspace) -> None:
+    root, cfg, info = mock_workspace
+    # Add a compact Secondary Screen CSV covering palbociclib across Ewing & control models.
+    sec_rows = []
+    for mid in info["ewing_ids"]:
+        sec_rows.append(
+            {
+                "broad_id": "BRD-CDK4INH",
+                "depmap_id": mid,
+                "screen_id": "MTS010",
+                "lower_limit": 0.05,
+                "r2": 0.85,
+                "auc": 0.32,
+                "ic50": 0.15,
+                "name": "palbociclib",
+                "passed_str_profiling": True,
+            }
+        )
+    for mid in info["ctrl_ids"][:15]:
+        sec_rows.append(
+            {
+                "broad_id": "BRD-CDK4INH",
+                "depmap_id": mid,
+                "screen_id": "HTS002",
+                "lower_limit": 0.8,
+                "r2": 0.4,
+                "auc": 0.88,
+                "ic50": 9.5,
+                "name": "palbociclib",
+                "passed_str_profiling": True,
+            }
+        )
+    sec_path = root / "data" / "raw" / "secondary.csv"
+    pd.DataFrame(sec_rows).to_csv(sec_path, index=False)
+    cfg.data.files.prism_secondary.filename = "secondary.csv"
+
+    run_pipeline(cfg, root, steps=("preprocess", "targets", "drugs", "secondary", "report"))
+
+    app_df = pd.read_csv(root / "results" / "drug_candidates_approved_pan_sarcoma.csv")
+    assert "sec_validated" in app_df.columns
+    assert "sec_sarcoma_median_r2" in app_df.columns
+    assert "sec_screens_used" in app_df.columns
+    palbo = app_df[app_df["drug_name"] == "palbociclib"].iloc[0]
+    assert bool(palbo["sec_validated"]) is True
+
+    report_text = (root / "results" / "report.md").read_text(encoding="utf-8")
+    assert "PRISM Secondary Screen（8点用量反応曲線 AUC / IC50）検証サマリー" in report_text
+    assert "Primary 承認済み候補の Secondary 用量反応詳細" in report_text
+    assert "Secondary 用量反応検証" in report_text
+
+    meta = json.loads((root / "results" / "run_metadata.json").read_text(encoding="utf-8"))
+    assert "prism_secondary" in meta["input_hashes"]
+    assert meta["secondary_audit"]["filename"] == "secondary.csv"

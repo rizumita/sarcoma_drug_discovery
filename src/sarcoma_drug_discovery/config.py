@@ -110,7 +110,11 @@ class SecondaryStatsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     prefer_screen_id: str = "MTS010"
+    min_dose_uM: float = Field(default=0.00061, gt=0.0)
     max_dose_uM: float = Field(default=10.0, gt=0.0)
+    max_auc_clip: float = Field(default=1.5, gt=0.0)
+    min_median_r2: float = Field(default=0.3, ge=-1.0, le=1.0)
+    min_auc_diff_max: float = Field(default=-0.1, le=0.0)
     potent_ic50_threshold_uM: float = Field(default=1.0, gt=0.0)
     min_samples_sarcoma: int = Field(default=3, ge=2)
     min_samples_control: int = Field(default=10, ge=2)
