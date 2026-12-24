@@ -59,7 +59,7 @@ uv run sarcoma-pipeline --config config.yaml --steps preprocess targets drugs re
 uv run sarcoma-pipeline --config config.yaml --steps fetch --force-fetch
 ```
 
-利用可能な `--steps`: `fetch`, `preprocess`, `targets`, `drugs`, `secondary`, `report`
+利用可能な `--steps`: `fetch`, `preprocess`, `targets`, `drugs`, `secondary`, `biomarkers`, `report`
 
 ## テスト
 
@@ -69,11 +69,13 @@ uv run pytest -v
 
 ## 主な出力 (`results/`)
 
-- `target_genes_{subtype_slug}.csv`: 全検定遺伝子の統計量・依存株数・`is_priority_target`
-- `drug_candidates_all_{subtype_slug}.csv`: 全薬剤候補（除外フラグ・承認情報・Tier 付き）
+- `target_genes_{subtype_slug}.csv`: 全検定遺伝子の統計量・依存株数・`is_priority_target`（`biomarkers` 実行時は mRNA 発現検証カラム付与）
+- `drug_candidates_all_{subtype_slug}.csv`: 全薬剤候補（除外フラグ・承認情報・Tier・Secondary 指標付き）
 - `drug_candidates_approved_{subtype_slug}.csv`: 承認済み有意候補（Tier 1 / 2a / 2b）
+- `biomarker_expression_drug_correlations.csv`: 発現バイオマーカー（`SLFN11` 等）× 臨床薬感受性の相関解析（`biomarkers` 実行時）
+- `biomarker_genetic_drug_stratification.csv`: 遺伝子変異・コピー数バイオマーカー（`TP53`, `MDM2`, `RB1`, `CDKN2A`, `ATRX` 等）による臨床薬感受性層別化（`biomarkers` 実行時）
 - `volcano_targets_{subtype_slug}.png`, `volcano_drugs_{subtype_slug}.png`
-- `heatmap_targets.png`, `heatmap_drugs.png`
+- `heatmap_targets.png`, `heatmap_drugs.png`, `biomarker_summary.png`
 - `report.md`: 臨床共有向けサマリーレポート（ポジティブコントロール確認・限界・引用情報含む）
 - `run_metadata.json`: 実行日時、`config.yaml` スナップショット、入力 SHA-256、除外件数、バージョン情報
 

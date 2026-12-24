@@ -154,6 +154,10 @@ def fetch_all_data(
         ("prism_secondary", config.data.files.prism_secondary, False, False),
         ("repurposing_hub_drugs", config.data.files.repurposing_hub_drugs, False, False),
         ("repurposing_hub_samples", config.data.files.repurposing_hub_samples, False, False),
+        ("omics_expression", config.data.files.omics_expression, False, True),
+        ("omics_mutations_damaging", config.data.files.omics_mutations_damaging, False, True),
+        ("omics_mutations_hotspot", config.data.files.omics_mutations_hotspot, False, True),
+        ("omics_cn", config.data.files.omics_cn, False, True),
     ]
 
     manifest: dict[str, dict[str, object]] = {}

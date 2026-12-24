@@ -55,6 +55,30 @@ data:
       url: "https://s3.amazonaws.com/data.clue.io/repurposing/downloads/repurposing_samples_20200324.txt"
       required_columns: []
       sha256: null
+    omics_expression:
+      filename: "OmicsExpressionProteinCodingGenesTPMLogp1.csv"
+      url: "https://ndownloader.figshare.com/files/51065489"
+      matrix_orientation: "models_x_features"
+      id_column: "ModelID"
+      sha256: null
+    omics_mutations_damaging:
+      filename: "OmicsSomaticMutationsMatrixDamaging.csv"
+      url: "https://ndownloader.figshare.com/files/51065747"
+      matrix_orientation: "models_x_features"
+      id_column: "ModelID"
+      sha256: null
+    omics_mutations_hotspot:
+      filename: "OmicsSomaticMutationsMatrixHotspot.csv"
+      url: "https://ndownloader.figshare.com/files/51065750"
+      matrix_orientation: "models_x_features"
+      id_column: "ModelID"
+      sha256: null
+    omics_cn:
+      filename: "OmicsAbsoluteCNGene.csv"
+      url: "https://ndownloader.figshare.com/files/51065303"
+      matrix_orientation: "models_x_features"
+      id_column: "ModelID"
+      sha256: null
 
 cohort:
   sarcoma_lineages:
@@ -108,6 +132,69 @@ statistics:
     min_samples_sarcoma: 3
     min_samples_control: 10
     exclude_failed_str_profiling: true
+  biomarkers:
+    expressed_tpm_logp1_threshold: 1.0
+    min_expressed_fraction: 0.5
+    expr_min_samples_sarcoma: 3
+    expr_min_samples_control: 10
+    cn_amp_threshold: 6.0
+    cn_del_threshold: 0.5
+    min_group_size: 4
+    min_corr_samples: 10
+    binary_mean_diff_abs_min: 0.5
+    responder_mean_max: -0.5
+    corr_rho_abs_min: 0.35
+    corr_high_low_diff_abs_min: 0.5
+    include_clinical_phases:
+      - "Approved"
+      - "Phase 3"
+      - "Phase 2"
+    exclude_pan_toxic: false
+    expression_biomarkers:
+      - "SLFN11"
+      - "MGMT"
+      - "MDM2"
+      - "CDK4"
+      - "BCL2"
+      - "GPX4"
+      - "SLC7A11"
+      - "MYC"
+    genetic_biomarkers:
+      - name: "TP53_altered"
+        gene: "TP53"
+        mode: "mut_or_del"
+        positive_label: "TP53 altered"
+        negative_label: "TP53 WT"
+      - name: "RB1_loss"
+        gene: "RB1"
+        mode: "mut_or_del"
+        positive_label: "RB1 loss"
+        negative_label: "RB1 intact"
+      - name: "CDKN2A_loss"
+        gene: "CDKN2A"
+        mode: "mut_or_del"
+        positive_label: "CDKN2A loss"
+        negative_label: "CDKN2A intact"
+      - name: "ATRX_altered"
+        gene: "ATRX"
+        mode: "mut_only"
+        positive_label: "ATRX altered"
+        negative_label: "ATRX WT"
+      - name: "MDM2_amp"
+        gene: "MDM2"
+        mode: "cn_amp"
+        positive_label: "MDM2 amplified"
+        negative_label: "MDM2 non-amp"
+      - name: "CDK4_amp"
+        gene: "CDK4"
+        mode: "cn_amp"
+        positive_label: "CDK4 amplified"
+        negative_label: "CDK4 non-amp"
+      - name: "MYC_amp"
+        gene: "MYC"
+        mode: "cn_amp"
+        positive_label: "MYC amplified"
+        negative_label: "MYC non-amp"
 
 approval:
   reference_csv: "data/reference/pmda_approved.csv"

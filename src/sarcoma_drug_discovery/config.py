@@ -56,6 +56,10 @@ class DataFilesConfig(BaseModel):
     prism_secondary: FileSpec = Field(default_factory=FileSpec)
     repurposing_hub_drugs: FileSpec = Field(default_factory=FileSpec)
     repurposing_hub_samples: FileSpec = Field(default_factory=FileSpec)
+    omics_expression: FileSpec = Field(default_factory=FileSpec)
+    omics_mutations_damaging: FileSpec = Field(default_factory=FileSpec)
+    omics_mutations_hotspot: FileSpec = Field(default_factory=FileSpec)
+    omics_cn: FileSpec = Field(default_factory=FileSpec)
 
 
 class DataConfig(BaseModel):
@@ -121,6 +125,106 @@ class SecondaryStatsConfig(BaseModel):
     exclude_failed_str_profiling: bool = True
 
 
+class GeneticBiomarkerSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    gene: str
+    mode: Literal["mut_or_del", "mut_only", "cn_amp", "cn_del"]
+    positive_label: str
+    negative_label: str
+
+
+def _default_genetic_biomarkers() -> list[GeneticBiomarkerSpec]:
+    return [
+        GeneticBiomarkerSpec(
+            name="TP53_altered",
+            gene="TP53",
+            mode="mut_or_del",
+            positive_label="TP53 altered",
+            negative_label="TP53 WT",
+        ),
+        GeneticBiomarkerSpec(
+            name="RB1_loss",
+            gene="RB1",
+            mode="mut_or_del",
+            positive_label="RB1 loss",
+            negative_label="RB1 intact",
+        ),
+        GeneticBiomarkerSpec(
+            name="CDKN2A_loss",
+            gene="CDKN2A",
+            mode="mut_or_del",
+            positive_label="CDKN2A loss",
+            negative_label="CDKN2A intact",
+        ),
+        GeneticBiomarkerSpec(
+            name="ATRX_altered",
+            gene="ATRX",
+            mode="mut_only",
+            positive_label="ATRX altered",
+            negative_label="ATRX WT",
+        ),
+        GeneticBiomarkerSpec(
+            name="MDM2_amp",
+            gene="MDM2",
+            mode="cn_amp",
+            positive_label="MDM2 amplified",
+            negative_label="MDM2 non-amp",
+        ),
+        GeneticBiomarkerSpec(
+            name="CDK4_amp",
+            gene="CDK4",
+            mode="cn_amp",
+            positive_label="CDK4 amplified",
+            negative_label="CDK4 non-amp",
+        ),
+        GeneticBiomarkerSpec(
+            name="MYC_amp",
+            gene="MYC",
+            mode="cn_amp",
+            positive_label="MYC amplified",
+            negative_label="MYC non-amp",
+        ),
+    ]
+
+
+class BiomarkerStatsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expressed_tpm_logp1_threshold: float = Field(default=1.0, ge=0.0)
+    min_expressed_fraction: float = Field(default=0.5, ge=0.0, le=1.0)
+    expr_min_samples_sarcoma: int = Field(default=3, ge=2)
+    expr_min_samples_control: int = Field(default=10, ge=2)
+    cn_amp_threshold: float = Field(default=6.0, gt=2.0)
+    cn_del_threshold: float = Field(default=0.5, ge=0.0)
+    min_group_size: int = Field(default=4, ge=2)
+    min_corr_samples: int = Field(default=10, ge=4)
+    binary_mean_diff_abs_min: float = Field(default=0.5, ge=0.0)
+    responder_mean_max: float = Field(default=-0.5, le=0.0)
+    corr_rho_abs_min: float = Field(default=0.35, ge=0.0, le=1.0)
+    corr_high_low_diff_abs_min: float = Field(default=0.5, ge=0.0)
+    include_clinical_phases: list[str] = Field(
+        default_factory=lambda: ["Approved", "Phase 3", "Phase 2"]
+    )
+    exclude_pan_toxic: bool = False
+    expression_biomarkers: list[str] = Field(
+        default_factory=lambda: [
+            "SLFN11",
+            "MGMT",
+            "MDM2",
+            "CDK4",
+            "BCL2",
+            "GPX4",
+            "SLC7A11",
+            "MYC",
+        ]
+    )
+    genetic_biomarkers: list[GeneticBiomarkerSpec] = Field(
+        default_factory=_default_genetic_biomarkers
+    )
+
+
 class StatisticsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -133,6 +237,7 @@ class StatisticsConfig(BaseModel):
     crispr: CrisprStatsConfig = Field(default_factory=CrisprStatsConfig)
     prism: PrismStatsConfig = Field(default_factory=PrismStatsConfig)
     secondary: SecondaryStatsConfig = Field(default_factory=SecondaryStatsConfig)
+    biomarkers: BiomarkerStatsConfig = Field(default_factory=BiomarkerStatsConfig)
 
 
 class ApprovalConfig(BaseModel):

@@ -345,3 +345,20 @@ PRISM 薬剤感受性データに対し Step 3 と同一の統計手法・符号
 
 4. **完了条件（Phase 1）**: `src`-layout の雛形作成、`cli.py` を含む全モジュールの実装、上記単体・境界値・モック E2E テストの `pytest` 全通過、および `README.md` へのセットアップ・手動データ配置・CLI 実行コマンド記載をもって Phase 1 完了とする。
 
+---
+
+## 7. Phase 2 拡張（実装済み）
+
+### Step 4c: PRISM Secondary Screen（8点用量反応曲線 AUC / IC50）検証 (`src/sarcoma_drug_discovery/analyze_secondary.py`)
+- PRISM Repurposing 19Q4 Secondary (`secondary-screen-dose-response-curve-parameters.csv`) を統合し、`MTS010` 優先・STR 失敗除外・AUC クリップ `[0.0, 1.5]`・IC50 左右打ち切り `[0.00061, 10.0] µM`・`R² >= 0.3` による直交検証を実施する。
+- CLI ステップ: `--steps secondary`
+
+### Step 4d: DepMap mRNA 発現検証 & バイオマーカー層別化 (`src/sarcoma_drug_discovery/analyze_biomarkers.py`)
+- **発現検証（Part A）**: DepMap 24Q4 `OmicsExpressionProteinCodingGenesTPMLogp1.csv`（`log2(TPM+1)`）を用い、`target_genes_{slug}.csv` に `expr_sarcoma_median_log2tpm`, `expr_frac_expressed`, `expr_mean_diff_log2tpm`, `expr_fdr`, `is_expressed_in_sarcoma`, `expr_validation_status`, `is_validated_priority_target` を冪等に付与し、非発現の CRISPR 偽陽性を識別する。
+- **遺伝子変異／コピー数バイオマーカー層別化（Part B1）**: `OmicsSomaticMutationsMatrixDamaging.csv`, `OmicsSomaticMutationsMatrixHotspot.csv`, `OmicsAbsoluteCNGene.csv` の複合判定（欠損株は陰性誤分類せず `NaN` 除外）により、`TP53`, `RB1`, `CDKN2A`, `ATRX`, `MDM2`, `CDK4`, `MYC` 等のバイオマーカーで臨床薬感受性を層別化し、`results/biomarker_genetic_drug_stratification.csv` に出力する。
+- **連続発現バイオマーカー相関（Part B2）**: `SLFN11`, `MGMT`, `MDM2`, `CDK4`, `BCL2`, `GPX4`, `SLC7A11`, `MYC` の mRNA 発現と臨床薬感受性（PRISM Primary）の Spearman/Pearson 相関・中央値分割差を算出し、`results/biomarker_expression_drug_correlations.csv` に出力する。
+- **サブタイプ交絡調整**: `OncotreePrimaryDisease` を固定効果とする Frisch-Waugh-Lovell OLS（`subtype_adj_beta`, `subtype_adj_p`）を全バイオマーカー検定に併記する。
+- CLI ステップ: `--steps biomarkers`
+- 監査ログ・可視化: `data/processed/biomarker_audit.json`, `results/biomarker_summary.png`
+
+

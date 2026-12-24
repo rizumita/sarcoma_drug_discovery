@@ -184,3 +184,107 @@ def test_e2e_with_secondary_step_updates_csv_and_report(mock_workspace) -> None:
     meta = json.loads((root / "results" / "run_metadata.json").read_text(encoding="utf-8"))
     assert "prism_secondary" in meta["input_hashes"]
     assert meta["secondary_audit"]["filename"] == "secondary.csv"
+
+
+def test_e2e_with_biomarkers_step_updates_targets_csv_and_report(mock_workspace) -> None:
+    root, cfg, info = mock_workspace
+    raw_dir = root / "data" / "raw"
+    all_models = info["ewing_ids"] + info["osteo_ids"] + info["lipo_ids"] + info["ctrl_ids"]
+    sarc_models = info["ewing_ids"] + info["osteo_ids"] + info["lipo_ids"]
+    n_all = len(all_models)
+
+    rng = __import__("numpy").random.default_rng(99)
+    # Expression matrix with DepMap empty first header column & SYMBOL (ENTREZ) format
+    slfn11_vals = [
+        float(5.5 - 0.4 * idx) if m in sarc_models else 1.5
+        for idx, m in enumerate(all_models)
+    ]
+    expr_df = __import__("pandas").DataFrame(
+        {
+            "CDK4 (1019)": [4.8 if m in sarc_models else 2.5 for m in all_models],
+            "MDM2 (4193)": [0.1 if m in sarc_models else 2.0 for m in all_models],  # low/unexpressed!
+            "FLI1 (2313)": [5.2 if m in info["ewing_ids"] else 0.5 for m in all_models],
+            "SLFN11 (91607)": slfn11_vals,
+        },
+        index=all_models,
+    )
+    expr_df.index.name = ""
+    expr_df.to_csv(raw_dir / "expr.csv")
+
+    dam_df = __import__("pandas").DataFrame(
+        {
+            "TP53 (7157)": [1 if i < 6 else 0 for i in range(len(sarc_models))] + [0] * len(info["ctrl_ids"]),
+            "ATRX (546)": [1 if i < 4 else 0 for i in range(len(sarc_models))] + [0] * len(info["ctrl_ids"]),
+        },
+        index=all_models,
+    )
+    dam_df.index.name = ""
+    dam_df.to_csv(raw_dir / "mut_dam.csv")
+
+    hot_df = __import__("pandas").DataFrame(
+        {
+            "TP53 (7157)": [0] * n_all,
+        },
+        index=all_models,
+    )
+    hot_df.index.name = ""
+    hot_df.to_csv(raw_dir / "mut_hot.csv")
+
+    cn_df = __import__("pandas").DataFrame(
+        {
+            "TP53 (7157)": [2.0] * n_all,
+            "MDM2 (4193)": [8.0 if i < 5 else 2.0 for i in range(len(sarc_models))] + [2.0] * len(info["ctrl_ids"]),
+        },
+        index=all_models,
+    )
+    cn_df.index.name = ""
+    cn_df.to_csv(raw_dir / "abs_cn.csv")
+
+    cfg.data.files.omics_expression.filename = "expr.csv"
+    cfg.data.files.omics_mutations_damaging.filename = "mut_dam.csv"
+    cfg.data.files.omics_mutations_hotspot.filename = "mut_hot.csv"
+    cfg.data.files.omics_cn.filename = "abs_cn.csv"
+    cfg.statistics.biomarkers.min_group_size = 4
+    cfg.statistics.biomarkers.min_corr_samples = 8
+
+    # Make palbociclib track SLFN11 strongly in sarcoma models to assert non-empty output
+    p_mat_path = raw_dir / "Repurposing_Public_24Q2_Extended_Primary_Data_Matrix.csv"
+    p_mat = pd.read_csv(p_mat_path, index_col=0)
+    for idx, m in enumerate(sarc_models):
+        if m in p_mat.columns:
+            p_mat.loc["BRD-CDK4INH::batch1", m] = -2.0 + 0.1 * idx + float(rng.normal(0.0, 0.02))
+            p_mat.loc["BRD-CDK4INH::batch2", m] = -2.0 + 0.1 * idx + float(rng.normal(0.0, 0.02))
+    p_mat.to_csv(p_mat_path)
+
+    run_pipeline(cfg, root, steps=("preprocess", "targets", "drugs", "biomarkers", "report"))
+
+    t_pan = pd.read_csv(root / "results" / "target_genes_pan_sarcoma.csv")
+    assert "expr_validation_status" in t_pan.columns
+    assert "is_validated_priority_target" in t_pan.columns
+    cdk4 = t_pan[t_pan["gene_symbol"] == "CDK4"].iloc[0]
+    mdm2 = t_pan[t_pan["gene_symbol"] == "MDM2"].iloc[0]
+    assert cdk4["expr_validation_status"] == "expressed"
+    assert bool(cdk4["is_validated_priority_target"]) is True
+    assert mdm2["expr_validation_status"] == "low_or_unexpressed"
+    assert bool(mdm2["is_validated_priority_target"]) is False
+
+    assert (root / "results" / "biomarker_expression_drug_correlations.csv").exists()
+    assert (root / "results" / "biomarker_genetic_drug_stratification.csv").exists()
+    assert (root / "results" / "biomarker_summary.png").exists()
+
+    report_text = (root / "results" / "report.md").read_text(encoding="utf-8")
+    assert "DepMap 発現検証・バイオマーカー層別化サマリー" in report_text
+    assert "CRISPR 優先標的の mRNA 発現検証" in report_text
+    assert "発現検証" in report_text
+
+    meta = json.loads((root / "results" / "run_metadata.json").read_text(encoding="utf-8"))
+    assert "omics_expression" in meta["input_hashes"]
+    # In pan_sarcoma, MDM2 (0.1) and FLI1 (0.5 in 7/13 non-Ewing lines) are low/unexpressed.
+    pan_val = meta["biomarker_audit"]["target_expression_validation"]["pan_sarcoma"]
+    assert pan_val["n_priority_low_or_unexpressed"] == 2
+    assert set(pan_val["low_or_unexpressed_priority_genes"]) == {"FLI1", "MDM2"}
+    # In ewing_sarcoma, FLI1 (5.2) is expressed while MDM2 (0.1) is low/unexpressed.
+    t_ew = pd.read_csv(root / "results" / "target_genes_ewing_sarcoma.csv")
+    fli1_ew = t_ew[t_ew["gene_symbol"] == "FLI1"].iloc[0]
+    assert fli1_ew["expr_validation_status"] == "expressed"
+    assert bool(fli1_ew["is_validated_priority_target"]) is True
