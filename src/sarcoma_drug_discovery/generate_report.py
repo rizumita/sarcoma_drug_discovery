@@ -319,7 +319,24 @@ def _format_indication(val: object, *, max_items: int = 3) -> str:
     return _md_escape(", ".join(parts))
 
 
+def _fmt_ic50(val: object, max_dose_uM: float = 10.0) -> str:
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return "未測定"
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return "未測定"
+    if not np.isfinite(v):
+        return "未測定"
+    if v >= max_dose_uM:
+        return f">{max_dose_uM:g}"
+    if v < 0.01:
+        return f"{v:.3f}"
+    return f"{v:.2f}"
+
+
 def _build_drug_table(df: pd.DataFrame) -> str:
+    has_sec = "sec_ic50_sarcoma_median_uM" in df.columns
     headers = [
         "薬剤名",
         "Tier",
@@ -337,28 +354,45 @@ def _build_drug_table(df: pd.DataFrame) -> str:
         "Cohen's d",
         "FDR",
     ]
+    if has_sec:
+        headers.extend(["Sec AUC差", "Sec IC50(µM)", "IC50選択性", "用量反応検証"])
     rows: list[list[str]] = []
     for _, r in df.iterrows():
         ind = r.get("approved_indications") or r.get("indication") or ""
-        rows.append(
-            [
-                _md_escape(r.get("drug_name", "")),
-                _md_escape(r.get("tier", "")),
-                _md_escape(r.get("clinical_repurposing_status", "")),
-                _format_approval_cell(r, "fda_status", "fda_approved"),
-                _format_approval_cell(r, "pmda_status", "pmda_approved"),
-                _format_indication(ind),
-                _md_escape(r.get("target", "")),
-                _md_escape(r.get("matched_targets", "")),
-                str(int(r.get("n_targets", 0))) if pd.notna(r.get("n_targets")) else "0",
-                _md_escape(r.get("moa", "")),
-                _md_escape(r.get("moa_direction_status", "")),
-                "⚠" if bool(r.get("is_topical_or_non_systemic", False)) else "－",
-                _fmt_float(r.get("mean_diff")),
-                _fmt_float(r.get("cohens_d")),
-                _fmt_float(r.get("fdr")),
-            ]
-        )
+        row_cells = [
+            _md_escape(r.get("drug_name", "")),
+            _md_escape(r.get("tier", "")),
+            _md_escape(r.get("clinical_repurposing_status", "")),
+            _format_approval_cell(r, "fda_status", "fda_approved"),
+            _format_approval_cell(r, "pmda_status", "pmda_approved"),
+            _format_indication(ind),
+            _md_escape(r.get("target", "")),
+            _md_escape(r.get("matched_targets", "")),
+            str(int(r.get("n_targets", 0))) if pd.notna(r.get("n_targets")) else "0",
+            _md_escape(r.get("moa", "")),
+            _md_escape(r.get("moa_direction_status", "")),
+            "⚠" if bool(r.get("is_topical_or_non_systemic", False)) else "－",
+            _fmt_float(r.get("mean_diff")),
+            _fmt_float(r.get("cohens_d")),
+            _fmt_float(r.get("fdr")),
+        ]
+        if has_sec:
+            if pd.isna(r.get("sec_n_sarcoma")):
+                row_cells.extend(["未測定", "未測定", "－", "未測定"])
+            else:
+                val_flag = r.get("sec_validated")
+                val_str = "✓" if (pd.notna(val_flag) and bool(val_flag)) else "－"
+                fold_v = r.get("sec_ic50_fold_selectivity")
+                fold_str = f"{float(fold_v):.1f}x" if pd.notna(fold_v) and np.isfinite(float(fold_v)) else "－"
+                row_cells.extend(
+                    [
+                        _fmt_float(r.get("sec_auc_diff")),
+                        _fmt_ic50(r.get("sec_ic50_sarcoma_median_uM")),
+                        fold_str,
+                        val_str,
+                    ]
+                )
+        rows.append(row_cells)
     return _markdown_table(headers, rows)
 
 
@@ -524,6 +558,10 @@ def run_generate_report(
         da_path = proc_dir / "drug_audit.json"
         if da_path.exists():
             drug_audit = json.loads(da_path.read_text(encoding="utf-8"))
+    secondary_audit: dict[str, Any] = {}
+    sa_path = proc_dir / "secondary_audit.json"
+    if sa_path.exists():
+        secondary_audit = json.loads(sa_path.read_text(encoding="utf-8"))
     cohorts = summary["cohorts"]
     crispr_subtypes = cohorts["crispr"]["subtypes"]
     prism_subtypes = cohorts["prism"]["subtypes"]
@@ -753,6 +791,8 @@ def run_generate_report(
         sub_idx += 1
 
     input_hashes = dict(summary.get("input_hashes", {}))
+    if secondary_audit.get("sha256"):
+        input_hashes["prism_secondary"] = str(secondary_audit["sha256"])
     pmda_ref_info: dict[str, Any] = {"present": False}
     if config.approval.reference_csv:
         ref_path = base_dir / config.approval.reference_csv
@@ -786,8 +826,43 @@ def run_generate_report(
     else:
         pmda_section_lines = ["- **PMDA 参照テーブル**: 未配置（`PMDA = 未照合`）"]
 
+    sec_section_lines: list[str] = []
+    if secondary_audit.get("subtypes"):
+        sec_rows: list[list[str]] = []
+        for s_slug, s_meta in secondary_audit["subtypes"].items():
+            sec_rows.append(
+                [
+                    s_slug,
+                    str(s_meta.get("sec_n_sarcoma", 0)),
+                    str(s_meta.get("sec_compounds_tested", 0)),
+                    f"{s_meta.get('primary_approved_covered', 0)} / {s_meta.get('primary_approved_total', 0)}",
+                    str(s_meta.get("primary_approved_validated", 0)),
+                    str(s_meta.get("primary_approved_sub_uM", 0)),
+                ]
+            )
+        sec_section_lines = [
+            "",
+            "### PRISM Secondary Screen（8点用量反応曲線 AUC / IC50）検証サマリー",
+            "",
+            f"- 優先スクリーン: `{secondary_audit.get('prefer_screen_id', 'MTS010')}` / 上限濃度（右側打ち切り）: `{secondary_audit.get('max_dose_uM', 10.0)} µM`",
+            "",
+            _markdown_table(
+                ["サブタイプ", "Secondary n", "評価薬剤数", "Primary承認薬カバー", "用量反応検証 ✓", "IC50 < 1 µM"],
+                sec_rows,
+            ),
+            "",
+        ]
+
+    sec_citation_line = (
+        f"- **PRISM Secondary Screen**: PRISM Repurposing 19Q4 Secondary (`{secondary_audit['filename']}`, "
+        f"優先 `{secondary_audit.get('prefer_screen_id', 'MTS010')}`)"
+        if secondary_audit.get("filename")
+        else "- **PRISM Secondary Screen**: 未統合"
+    )
+
     report_lines.extend(
         [
+            *sec_section_lines,
             "",
             "## 6. 解析の限界（Limitations）と Phase 2 推奨事項",
             "",
@@ -795,12 +870,13 @@ def run_generate_report(
             "- **2D 単剤培養による偽陰性**: 肝 CYP 代謝が必要なプロドラッグ（イホスファミド、シクロホスファミド、ダカルバジン等）は PRISM 2D 培養では検出されにくい。",
             "- **腫瘍微小環境・免疫応答・併用療法の非対象**: 免疫チェックポイント阻害薬、血管新生阻害薬の微小環境依存作用、併用療法はスコープ外。",
             "- **臨床到達濃度（unbound Cmax）の未自動照合**: ウェット検証前に Secondary screen の IC50/AUC と臨床遊離血中濃度（unbound Cmax）の比較確認が必須。",
-            "- **Phase 2 推奨事項**: DepMap 発現量データ（`OmicsExpressionProteinCodingGenesTPMLogp1.csv`）による非発現遺伝子除外、PRISM Secondary screen（用量反応 AUC/IC50）統合、Cmax 照合、および増殖速度補正。",
+            "- **Phase 2 推奨事項**: DepMap 発現量データ（`OmicsExpressionProteinCodingGenesTPMLogp1.csv`）による非発現遺伝子除外、Cmax 自動照合、および増殖速度補正。",
             "",
             "## 7. データソース・ライセンス・引用情報",
             "",
             f"- **DepMap**: {config.data.depmap_release}（Tsherniak et al., *Cell* 2017; Meyers et al., *Nature Genetics* 2017; Dempster et al., *Genome Biology* 2021）",
             f"- **PRISM Repurposing**: {config.data.prism_release}（Corsello et al., *Nature Cancer* 2020）",
+            sec_citation_line,
             f"- **ChEMBL API**: 有効=`{config.approval.enable_chembl_api}`（照合実行日: `{now_iso}`）",
             f"- **KEGG DRUG API（実行時照合）**: 有効=`{config.approval.enable_kegg_api}`（学術利用・非商用限定ライセンス）",
             *pmda_section_lines,
@@ -818,6 +894,7 @@ def run_generate_report(
         "config_snapshot": config.model_dump(mode="json"),
         "input_hashes": input_hashes,
         "pmda_reference": pmda_ref_info,
+        "secondary_audit": secondary_audit,
         "exclusion_summary": {
             "excluded_non_cancer_or_type": cohorts.get("excluded_non_cancer_or_type", 0),
             "common_essentials_count": summary.get("common_essentials_count", 0),

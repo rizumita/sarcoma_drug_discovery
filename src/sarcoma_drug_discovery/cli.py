@@ -8,13 +8,14 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from sarcoma_drug_discovery.analyze_drugs import run_analyze_drugs
+from sarcoma_drug_discovery.analyze_secondary import run_analyze_secondary
 from sarcoma_drug_discovery.analyze_targets import run_analyze_targets
 from sarcoma_drug_discovery.config import PipelineConfig, load_config
 from sarcoma_drug_discovery.fetch_data import fetch_all_data
 from sarcoma_drug_discovery.generate_report import run_generate_report
 from sarcoma_drug_discovery.preprocess import run_preprocess
 
-ALL_STEPS = ("fetch", "preprocess", "targets", "drugs", "report")
+ALL_STEPS = ("fetch", "preprocess", "targets", "drugs", "secondary", "report")
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +52,8 @@ def run_pipeline(
         elif step == "drugs":
             drug_audit = run_analyze_drugs(config, base_dir, session=session)
             outputs["drugs"] = drug_audit
+        elif step == "secondary":
+            outputs["secondary"] = run_analyze_secondary(config, base_dir)
         elif step == "report":
             outputs["report"] = run_generate_report(
                 config,

@@ -59,7 +59,7 @@ uv run sarcoma-pipeline --config config.yaml --steps preprocess targets drugs re
 uv run sarcoma-pipeline --config config.yaml --steps fetch --force-fetch
 ```
 
-利用可能な `--steps`: `fetch`, `preprocess`, `targets`, `drugs`, `report`
+利用可能な `--steps`: `fetch`, `preprocess`, `targets`, `drugs`, `secondary`, `report`
 
 ## テスト
 

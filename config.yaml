@@ -35,8 +35,15 @@ data:
       required_columns: []
       sha256: null
     prism_secondary:
-      filename: null
-      url: null
+      filename: "secondary-screen-dose-response-curve-parameters.csv"
+      url: "https://ndownloader.figshare.com/files/20237739"
+      required_columns:
+        - "broad_id"
+        - "depmap_id"
+        - "screen_id"
+        - "auc"
+        - "ic50"
+        - "name"
       sha256: null
     repurposing_hub_drugs:
       filename: "repurposing_drugs_20200324.txt"
@@ -90,6 +97,13 @@ statistics:
   prism:
     mean_diff_max: -0.5
     control_median_min: -1.5
+  secondary:
+    prefer_screen_id: "MTS010"
+    max_dose_uM: 10.0
+    potent_ic50_threshold_uM: 1.0
+    min_samples_sarcoma: 3
+    min_samples_control: 10
+    exclude_failed_str_profiling: true
 
 approval:
   reference_csv: "data/reference/pmda_approved.csv"

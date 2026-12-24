@@ -106,6 +106,17 @@ class PrismStatsConfig(BaseModel):
     control_median_min: float = -1.5
 
 
+class SecondaryStatsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    prefer_screen_id: str = "MTS010"
+    max_dose_uM: float = Field(default=10.0, gt=0.0)
+    potent_ic50_threshold_uM: float = Field(default=1.0, gt=0.0)
+    min_samples_sarcoma: int = Field(default=3, ge=2)
+    min_samples_control: int = Field(default=10, ge=2)
+    exclude_failed_str_profiling: bool = True
+
+
 class StatisticsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -117,6 +128,7 @@ class StatisticsConfig(BaseModel):
     effect_size_method: Literal["welch_cohens_d"] = "welch_cohens_d"
     crispr: CrisprStatsConfig = Field(default_factory=CrisprStatsConfig)
     prism: PrismStatsConfig = Field(default_factory=PrismStatsConfig)
+    secondary: SecondaryStatsConfig = Field(default_factory=SecondaryStatsConfig)
 
 
 class ApprovalConfig(BaseModel):

@@ -193,7 +193,7 @@ ChEMBL API は日本の PMDA 承認ステータスを直接保持しないため
 - `CRISPRInferredCommonEssentials.csv`: 共通必須遺伝子リスト（汎細胞毒性除外用）
 - PRISM Primary screen データ行列（log2 fold-change）および化合物メタデータ（`broad_id`/`IDs`, 薬剤名/`Drug.Name`, `moa`/`MOA`, `target`/`repurposing_target`）
 - （任意）Broad Drug Repurposing Hub 補助テーブル（`repurposing_drugs_*.txt`, `repurposing_samples_*.txt`）：PRISM 24Q2 に含まれない `clinical_phase` / `indication` / `InChIKey` / `smiles` を補完する
-- （任意）PRISM Secondary screen（用量反応 AUC / IC50）
+- （任意）PRISM Secondary screen（用量反応 AUC / IC50：`secondary-screen-dose-response-curve-parameters.csv`）— Phase 2 拡張 `analyze_secondary.py`（`--steps secondary`）により、`MTS010` 優先重複排除・`passed_str_profiling` フィルタ・上限濃度 `10 µM` 右側打ち切りで Primary 候補を直交バリデーションする。
 
 要件:
 1. **ストリーミング＋アトミック保存**: 一時ファイル（`.part`）へストリーミングダウンロードし、完了・サイズ検証（および `sha256` 指定時はハッシュ検証）後にリネームする。
