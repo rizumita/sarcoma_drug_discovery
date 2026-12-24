@@ -373,4 +373,18 @@ PRISM 薬剤感受性データに対し Step 3 と同一の統計手法・符号
 - CLI ステップ: `--steps confounders`
 - 監査ログ: `data/processed/confounder_audit.json`
 
+### Step 4g: 融合遺伝子カタログ・妥当性検証 & FP-RMS vs FN-RMS 層別化 (`src/sarcoma_drug_discovery/analyze_fusions.py`)
+- DepMap 24Q4 `OmicsFusionFiltered.csv`（Figshare `51065693`）を統合し、既知の肉腫定義的融合（`EWSR1/FUS::ETS`, `PAX3::FOXO1`, `PAX7::FOXO1`, `SS18::SSX`, `FUS/EWSR1::DDIT3`, `CIC::DUX4` 等、相互転座含む）を照合・検証する。
+- RNA-seq 未測定株（`OmicsFusionFiltered.csv` および `OmicsExpressionProteinCodingGenesTPMLogp1.csv` の双方に非収載）は `RNA-seq Unmeasured` として保護し、`FN-RMS` に誤分類しない。
+- 重複除去済み RMS コホートを **FP-RMS** vs **FN-RMS** に層別化し、CRISPR / PRISM 差次比較を出力する（`GPX4` 等の Common Essential 注目遺伝子は非 CE の FDR 分母を汚染せず別枠出力）。
+- CLI ステップ: `--steps fusions`
+- 出力・可視化: `results/fusion_cell_line_catalog.csv`, `results/fusion_rms_crispr_comparison.csv`, `results/fusion_rms_prism_comparison.csv`, `data/processed/fusion_audit.json`, `results/fusion_rms_stratification.png`
+
+### Step 4h: キュレーション済み経路エンリッチメント & セレノシステイン / GPX4 深掘り (`src/sarcoma_drug_discovery/analyze_pathways.py`)
+- 12 種の肉腫脆弱性経路について全遺伝子（incl-CE）・非 Common Essential（non-CE）の両観点で片側 MWU / Fisher ORA および HC3 交絡補正済み経路スコア検定を実行する。
+- `GPX4*`（DepMap Common Essential 除外ギャップ）を含むセレノシステイン生合成・チオレドキシン・Fe-S クラスター・フェロトーシス・メバロン酸・EMT 遺伝子群のサブタイプ横断テーブルを出力する。
+- レドックス／フェロトーシス／スタチン系薬剤の PRISM 監査（非収載の直接 GPX4 阻害ツール化合物 `RSL3`, `ML210`, `ML162`, `FIN56` も明示）および `seleno_core_score` との発現・臨床薬剤カップリング相関を算出する。
+- CLI ステップ: `--steps pathways`
+- 出力・可視化: `results/pathway_enrichment_crispr.csv`, `results/pathway_selenocysteine_genes.csv`, `results/pathway_redox_drugs.csv`, `results/pathway_seleno_drug_correlations.csv`, `data/processed/pathway_audit.json`, `results/pathway_selenocysteine_heatmap.png`
+
 

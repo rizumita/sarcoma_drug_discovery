@@ -60,6 +60,7 @@ class DataFilesConfig(BaseModel):
     omics_mutations_damaging: FileSpec = Field(default_factory=FileSpec)
     omics_mutations_hotspot: FileSpec = Field(default_factory=FileSpec)
     omics_cn: FileSpec = Field(default_factory=FileSpec)
+    omics_fusion: FileSpec = Field(default_factory=FileSpec)
 
 
 class DataConfig(BaseModel):
@@ -261,6 +262,46 @@ class ConfounderStatsConfig(BaseModel):
     proliferation_genes: list[str] = Field(default_factory=_default_proliferation_genes)
 
 
+def _default_rms_spotlight_genes() -> list[str]:
+    return [
+        "PAX3",
+        "FOXO1",
+        "MYOD1",
+        "MYCN",
+        "ALK",
+        "IGF1R",
+        "FGFR4",
+        "CDK4",
+        "EMC2",
+        "MMGT1",
+        "ZEB2",
+        "TXNRD1",
+        "GPX4",
+        "SEPHS2",
+    ]
+
+
+class FusionStatsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    min_ffpm: float = Field(default=0.0, ge=0.0)
+    min_samples_fusion_group: int = Field(default=3, ge=2)
+    min_samples_control: int = Field(default=20, ge=2)
+    rms_spotlight_genes: list[str] = Field(default_factory=_default_rms_spotlight_genes)
+
+
+class PathwayStatsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    min_pathway_genes: int = Field(default=3, ge=2)
+    min_corr_samples: int = Field(default=15, ge=5)
+    include_clinical_phases: list[str] = Field(
+        default_factory=lambda: ["Approved", "Phase 3", "Phase 2"]
+    )
+
+
 class StatisticsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -275,6 +316,8 @@ class StatisticsConfig(BaseModel):
     secondary: SecondaryStatsConfig = Field(default_factory=SecondaryStatsConfig)
     biomarkers: BiomarkerStatsConfig = Field(default_factory=BiomarkerStatsConfig)
     confounders: ConfounderStatsConfig = Field(default_factory=ConfounderStatsConfig)
+    fusions: FusionStatsConfig = Field(default_factory=FusionStatsConfig)
+    pathways: PathwayStatsConfig = Field(default_factory=PathwayStatsConfig)
 
 
 class ApprovalConfig(BaseModel):

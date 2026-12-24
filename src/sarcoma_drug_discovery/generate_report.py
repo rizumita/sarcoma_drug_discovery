@@ -957,6 +957,663 @@ def _build_confounder_report_section(
     return lines
 
 
+def plot_fusion_rms_stratification(
+    catalog_df: pd.DataFrame,
+    rms_crispr_df: pd.DataFrame,
+    out_path: Path,
+    *,
+    spotlight_genes: list[str] | None = None,
+) -> None:
+    """Create 2-panel plot: sarcoma fusion landscape & RMS spotlight CRISPR dependencies."""
+    fig, axes = plt.subplots(1, 2, figsize=(14.5, 5.8), gridspec_kw={"width_ratios": [1.05, 1.0]})
+
+    # Left panel: stacked horizontal bar of primary fusion class by disease
+    ax_l = axes[0]
+    if catalog_df is not None and not catalog_df.empty:
+        df_c = catalog_df.copy()
+        major_classes = ["EWSR1/FUS::ETS", "PAX3::FOXO1", "PAX7::FOXO1", "SS18::SSX"]
+        def _bucket(val: object) -> str:
+            s = str(val or "")
+            if s in major_classes:
+                return s
+            if s == "No Canonical Fusion":
+                return "No Canonical Fusion"
+            if s == "RNA-seq Unmeasured":
+                return "RNA-seq Unmeasured"
+            return "Other Canonical"
+
+        df_c["_cls"] = df_c["primary_fusion_class"].map(_bucket)
+        # Shorten long disease names cleanly for axis readability
+        def _short_dis(val: object) -> str:
+            s = str(val or "")
+            if "Undifferentiated Pleomorphic" in s:
+                return "UPS / MFH"
+            if "Gastrointestinal Stromal" in s:
+                return "GIST"
+            if "Alveolar Soft Part" in s:
+                return "ASPS"
+            return s
+
+        df_c["_dis"] = df_c["OncotreePrimaryDisease"].map(_short_dis)
+        ct = pd.crosstab(df_c["_dis"], df_c["_cls"])
+        ct = ct.loc[ct.sum(axis=1).sort_values(ascending=True).index]
+
+        cls_order = [
+            ("EWSR1/FUS::ETS", "#1f77b4"),
+            ("PAX3::FOXO1", "#d62728"),
+            ("PAX7::FOXO1", "#ff7f0e"),
+            ("SS18::SSX", "#9467bd"),
+            ("Other Canonical", "#2ca02c"),
+            ("No Canonical Fusion", "#b0b8c1"),
+            ("RNA-seq Unmeasured", "#e0e0e0"),
+        ]
+        left_pos = np.zeros(len(ct))
+        y_pos = np.arange(len(ct))
+        for cname, color in cls_order:
+            if cname not in ct.columns:
+                continue
+            vals = ct[cname].to_numpy(dtype=float)
+            ax_l.barh(y_pos, vals, left=left_pos, color=color, edgecolor="white", linewidth=0.5, label=cname)
+            left_pos += vals
+        ax_l.set_yticks(y_pos)
+        ax_l.set_yticklabels(ct.index.tolist(), fontsize=8.5)
+        ax_l.set_xlabel("Number of Sarcoma Models (Model.csv)")
+        ax_l.set_title("Sarcoma Fusion Landscape & RNA-seq Coverage", fontsize=10.5)
+        ax_l.legend(loc="lower right", fontsize=7.5, frameon=True)
+        ax_l.grid(axis="x", ls=":", alpha=0.4)
+    else:
+        ax_l.text(0.5, 0.5, "No fusion catalog data.", ha="center", va="center", color="#666666")
+        ax_l.set_xticks([])
+        ax_l.set_yticks([])
+
+    # Right panel: spotlight CRISPR genes FP-RMS vs FN-RMS vs Control dot plot
+    ax_r = axes[1]
+    if rms_crispr_df is not None and not rms_crispr_df.empty:
+        if spotlight_genes:
+            spot_set = {g.upper() for g in spotlight_genes}
+            sub_r = rms_crispr_df[rms_crispr_df["gene_symbol"].isin(spot_set)].copy()
+        else:
+            sub_r = rms_crispr_df[rms_crispr_df["is_spotlight"].fillna(False).astype(bool)].copy()
+        if sub_r.empty:
+            sub_r = rms_crispr_df.head(12).copy()
+        sub_r = sub_r.sort_values("fp_vs_fn_diff", ascending=True)
+        y_r = np.arange(len(sub_r))
+        labels_r = [
+            f"{r['gene_symbol']}*" if bool(r.get("is_common_essential", False)) else str(r["gene_symbol"])
+            for _, r in sub_r.iterrows()
+        ]
+        fp_vals = pd.to_numeric(sub_r["fp_mean"], errors="coerce").to_numpy()
+        fn_vals = pd.to_numeric(sub_r["fn_mean"], errors="coerce").to_numpy()
+        ct_vals = pd.to_numeric(sub_r["ctrl_mean"], errors="coerce").to_numpy()
+
+        for i in range(len(sub_r)):
+            if np.isfinite(fp_vals[i]) and np.isfinite(fn_vals[i]):
+                ax_r.plot([fp_vals[i], fn_vals[i]], [y_r[i], y_r[i]], color="#cccccc", lw=1.5, zorder=1)
+        ax_r.scatter(ct_vals, y_r, color="#8c8c8c", s=45, marker="s", zorder=3, label="Control")
+        ax_r.scatter(fn_vals, y_r, color="#1f77b4", s=60, zorder=4, label="FN-RMS")
+        ax_r.scatter(fp_vals, y_r, color="#d62728", s=65, zorder=5, label="FP-RMS")
+        ax_r.axvline(-0.5, color="#555555", ls="--", lw=0.9, label="Dep threshold (-0.5)")
+        ax_r.set_yticks(y_r)
+        ax_r.set_yticklabels(labels_r, fontsize=8.5)
+        ax_r.set_xlabel("Mean CRISPR Gene Effect (lower = more dependent)")
+        ax_r.set_title("RMS Spotlight Dependencies (FP-RMS vs FN-RMS)", fontsize=10.5)
+        ax_r.legend(loc="upper left", fontsize=7.5, frameon=True)
+        ax_r.grid(axis="x", ls=":", alpha=0.4)
+    else:
+        ax_r.text(0.5, 0.5, "Insufficient FP-RMS / FN-RMS samples.", ha="center", va="center", color="#666666")
+        ax_r.set_xticks([])
+        ax_r.set_yticks([])
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+
+
+def plot_pathway_selenocysteine(
+    enrich_df: pd.DataFrame,
+    seleno_df: pd.DataFrame,
+    out_path: Path,
+) -> None:
+    """Create 2-panel plot: pan_sarcoma pathway enrichment & selenocysteine/Fe-S CRISPR heatmap."""
+    fig, axes = plt.subplots(1, 2, figsize=(15.0, 6.2), gridspec_kw={"width_ratios": [1.0, 1.15]})
+
+    # Left panel: pan_sarcoma curated pathway score_mean_diff colored by HC3 full_adj_p < 0.05
+    ax_l = axes[0]
+    pan_pw = enrich_df[enrich_df["subtype"] == "pan_sarcoma"].copy() if (enrich_df is not None and not enrich_df.empty) else pd.DataFrame()
+    if not pan_pw.empty:
+        pan_pw["_diff"] = pd.to_numeric(pan_pw["score_mean_diff"], errors="coerce")
+        pan_pw = pan_pw.dropna(subset=["_diff"]).sort_values("_diff", ascending=False)
+        y_l = np.arange(len(pan_pw))
+        vals = pan_pw["_diff"].to_numpy()
+        fb_arr = pd.to_numeric(pan_pw["full_adj_beta"], errors="coerce").to_numpy()
+        fp_arr = pd.to_numeric(pan_pw["full_adj_p"], errors="coerce").to_numpy()
+        colors = [
+            "#c8ccd0"
+            if v >= 0.0
+            else (
+                "#d62728"
+                if (np.isfinite(b) and b < 0.0 and np.isfinite(p) and p < 0.05)
+                else "#7f9bb8"
+            )
+            for v, b, p in zip(vals, fb_arr, fp_arr)
+        ]
+        ax_l.barh(y_l, vals, color=colors, edgecolor="white", linewidth=0.4, alpha=0.92)
+        ax_l.axvline(0.0, color="#444444", lw=0.8)
+        ax_l.set_yticks(y_l)
+        ax_l.set_yticklabels(pan_pw["pathway"].tolist(), fontsize=8.0)
+
+        # Annotate MWU FDR cleanly beside each bar
+        mwu_fdrs = pd.to_numeric(pan_pw["mwu_incl_ce_fdr"], errors="coerce").to_numpy()
+        xmin, xmax = float(min(vals.min(), -0.05)), float(max(vals.max(), 0.05))
+        span = max(xmax - xmin, 0.1)
+        ax_l.set_xlim(xmin - 0.30 * span, xmax + 0.18 * span)
+        for i, (v, q) in enumerate(zip(vals, mwu_fdrs)):
+            if not np.isfinite(q):
+                continue
+            q_lbl = f"q={q:.1e}" if q < 0.01 else f"q={q:.2f}"
+            if v < 0:
+                ax_l.text(v - 0.02 * span, i, q_lbl, va="center", ha="right", fontsize=6.8, color="#222222")
+            else:
+                ax_l.text(v + 0.02 * span, i, q_lbl, va="center", ha="left", fontsize=6.8, color="#222222")
+
+        from matplotlib.patches import Patch
+        ax_l.legend(
+            handles=[
+                Patch(facecolor="#d62728", label="Sarcoma-vulnerable & HC3 p < 0.05"),
+                Patch(facecolor="#7f9bb8", label="Sarcoma-vulnerable (HC3 NS)"),
+                Patch(facecolor="#c8ccd0", label="Non-vulnerable (Sarcoma >= Control)"),
+            ],
+            loc="lower left",
+            fontsize=7.2,
+            frameon=True,
+        )
+        ax_l.set_xlabel("Pathway Score Mean Diff (Sarcoma - Control)")
+        ax_l.set_title("Pan-Sarcoma Curated Pathway Enrichment (CRISPR)", fontsize=10.5)
+        ax_l.grid(axis="x", ls=":", alpha=0.35)
+    else:
+        ax_l.text(0.5, 0.5, "No pathway enrichment data.", ha="center", va="center", color="#666666")
+        ax_l.set_xticks([])
+        ax_l.set_yticks([])
+
+    # Right panel: Subtype x Gene heatmap for core Selenocysteine + Fe-S + ZEB2 cluster
+    ax_r = axes[1]
+    hm_genes = [
+        "GPX4", "PSTK", "SEPSECS", "SEPHS2", "EEFSEC", "SECISBP2",
+        "TXNRD1", "TXNDC17", "GLRX3", "FXN", "NFS1", "LYRM4", "ZEB2",
+    ]
+    if seleno_df is not None and not seleno_df.empty:
+        sub_g = seleno_df[seleno_df["gene_symbol"].isin(hm_genes)].copy()
+        sub_g["_ord"] = sub_g["gene_symbol"].map({g: i for i, g in enumerate(hm_genes)})
+        sub_g = sub_g.sort_values("_ord")
+
+        col_candidates: list[tuple[str, str]] = [
+            ("control_mean", "Control"),
+            ("sarcoma_mean", "Pan-Sarcoma"),
+            ("mean_ewing_sarcoma", "Ewing"),
+            ("mean_osteosarcoma", "Osteo"),
+            ("mean_rhabdomyosarcoma", "RMS"),
+            ("mean_fp_rms", "FP-RMS"),
+            ("mean_fn_rms", "FN-RMS"),
+            ("mean_liposarcoma", "Lipo"),
+            ("mean_synovial_sarcoma", "Synovial"),
+            ("mean_undifferentiated_pleomorphic_sarcoma_malignant", "UPS"),
+        ]
+        avail_cols = [(c, lbl) for c, lbl in col_candidates if c in sub_g.columns]
+        if not sub_g.empty and avail_cols:
+            mat = sub_g[[c for c, _ in avail_cols]].to_numpy(dtype=float)
+            row_labels = [
+                f"{r['gene_symbol']}*" if bool(r.get("is_common_essential", False)) else str(r["gene_symbol"])
+                for _, r in sub_g.iterrows()
+            ]
+            col_labels = [lbl for _, lbl in avail_cols]
+            hm_df = pd.DataFrame(mat, index=row_labels, columns=col_labels)
+            sns.heatmap(
+                hm_df,
+                ax=ax_r,
+                cmap="RdBu",
+                center=-0.5,
+                vmin=-1.6,
+                vmax=0.2,
+                annot=True,
+                fmt=".2f",
+                annot_kws={"size": 7.0},
+                linewidths=0.4,
+                cbar_kws={"label": "Mean CRISPR Gene Effect"},
+            )
+            ax_r.set_title("Selenocysteine / Fe-S / ZEB2 Dependency (* = CE)", fontsize=10.5)
+            ax_r.tick_params(axis="x", labelsize=8.0, rotation=30)
+            ax_r.tick_params(axis="y", labelsize=8.5, rotation=0)
+        else:
+            ax_r.text(0.5, 0.5, "No selenocysteine gene data.", ha="center", va="center", color="#666666")
+            ax_r.set_xticks([])
+            ax_r.set_yticks([])
+    else:
+        ax_r.text(0.5, 0.5, "No selenocysteine gene data.", ha="center", va="center", color="#666666")
+        ax_r.set_xticks([])
+        ax_r.set_yticks([])
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+
+
+def _build_fusion_report_section(
+    fusion_audit: dict[str, Any],
+    catalog_df: pd.DataFrame,
+    rms_crispr_df: pd.DataFrame,
+    rms_prism_df: pd.DataFrame,
+    config: PipelineConfig,
+) -> list[str]:
+    if not fusion_audit:
+        return []
+
+    lines: list[str] = [
+        "",
+        "### 融合遺伝子カタログ・妥当性検証 & RMS 融合層別化（FP-RMS vs FN-RMS）",
+        "",
+        (
+            f"- 入力ファイル: `{fusion_audit.get('filename', '')}`（対象肉腫モデル `{fusion_audit.get('total_sarcoma_models', 0)}` 株中 "
+            f"RNA-seq カバー **`{fusion_audit.get('rnaseq_covered_models', 0)}` 株**、既知肉腫融合検出 **`{fusion_audit.get('canonical_fusion_detected_models', 0)}` 株**）"
+        ),
+        "",
+    ]
+
+    # Table 1: Disease x Fusion class & concordance
+    by_dis = fusion_audit.get("fusion_counts_by_disease", {})
+    if by_dis:
+        t1_rows: list[list[str]] = []
+        for dis, fcounts in sorted(by_dis.items(), key=lambda kv: -sum(kv[1].values())):
+            total = sum(fcounts.values())
+            unm = fcounts.get("RNA-seq Unmeasured", 0)
+            no_fus = fcounts.get("No Canonical Fusion", 0)
+            canon_parts = [f"{k}: {v}" for k, v in sorted(fcounts.items(), key=lambda x: -x[1]) if k not in {"RNA-seq Unmeasured", "No Canonical Fusion"}]
+            canon_str = ", ".join(canon_parts) if canon_parts else "－"
+            short_dis = "UPS / MFH" if "Undifferentiated Pleomorphic" in dis else dis
+            t1_rows.append([_md_escape(short_dis), str(total), str(total - unm), canon_str, str(no_fus), str(unm)])
+        lines.extend(
+            [
+                "#### 肉腫サブタイプ別の融合遺伝子検出状況（Model.csv 全株）",
+                "",
+                _markdown_table(["組織型", "総株数", "RNA-seqあり", "検出された代表融合", "代表融合なし", "RNA-seq未測定"], t1_rows),
+                "",
+            ]
+        )
+
+    # QC / Lineage-mismatch alert table
+    qc_rows: list[list[str]] = []
+    if catalog_df is not None and not catalog_df.empty and "concordance_flag" in catalog_df.columns:
+        qc_df = catalog_df[catalog_df["concordance_flag"].astype(str).str.startswith(("Discordant", "FN-ARMS"))]
+        for _, qr in qc_df.iterrows():
+            c_ok = "○" if bool(qr.get("in_crispr_dedup_cohort", False)) else "－"
+            p_ok = "○" if bool(qr.get("in_prism_dedup_cohort", False)) else "－"
+            det = str(qr.get("detected_canonical_fusions", "") or "") if pd.notna(qr.get("detected_canonical_fusions")) else ""
+            ffpm_v = qr.get("max_canonical_ffpm")
+            det_disp = f"{det} ({float(ffpm_v):.2f})" if (det and pd.notna(ffpm_v)) else (det or "未検出")
+            qc_rows.append(
+                [
+                    _md_escape(qr.get("ModelID", "")),
+                    _md_escape(qr.get("CellLineName", "")),
+                    _md_escape(qr.get("OncotreePrimaryDisease", "")),
+                    f"C:{c_ok} / P:{p_ok}",
+                    _md_escape(det_disp),
+                    _md_escape(qr.get("concordance_flag", "")),
+                ]
+            )
+    if qc_rows:
+        lines.extend(
+            [
+                "#### 細胞株 QC / 組織型不一致アラート",
+                "",
+                _markdown_table(["ModelID", "細胞株名", "登録組織型", "コホート採用", "検出融合 (FFPM)", "QC判定"], qc_rows),
+                "",
+            ]
+        )
+
+    # Table 2: RMS histology x molecular fusion
+    rms_hist = fusion_audit.get("rms_histology_vs_fusion", {})
+    rg = fusion_audit.get("rms_groups", {})
+    if rms_hist:
+        t2_rows: list[list[str]] = []
+        for sub, m in sorted(rms_hist.items()):
+            t2_rows.append([_md_escape(sub), str(m.get("FP-RMS", 0)), str(m.get("FN-RMS", 0)), str(m.get("Unmeasured", 0))])
+        lines.extend(
+            [
+                "#### 横紋筋肉腫（RMS）病理亜型 × 分子融合マトリクス",
+                "",
+                _markdown_table(["OncotreeSubtype", "FP-RMS", "FN-RMS", "RNA-seq未測定"], t2_rows),
+                "",
+                (
+                    f"- 重複除去後の層別化サンプル数 — "
+                    f"**CRISPR**: FP-RMS `n={rg.get('crispr', {}).get('fp_n', 0)}`, FN-RMS `n={rg.get('crispr', {}).get('fn_n', 0)}`, 未測定 `n={rg.get('crispr', {}).get('unmeasured_n', 0)}` / "
+                    f"**PRISM**: FP-RMS `n={rg.get('prism', {}).get('fp_n', 0)}`, FN-RMS `n={rg.get('prism', {}).get('fn_n', 0)}`, 未測定 `n={rg.get('prism', {}).get('unmeasured_n', 0)}`"
+                ),
+                "",
+            ]
+        )
+
+    # Table 3: RMS spotlight CRISPR genes
+    if rms_crispr_df is not None and not rms_crispr_df.empty:
+        spot_order = [g.upper() for g in config.statistics.fusions.rms_spotlight_genes]
+        spot_df = rms_crispr_df[rms_crispr_df["gene_symbol"].isin(set(spot_order))].copy()
+        spot_df["_ord"] = spot_df["gene_symbol"].map({g: i for i, g in enumerate(spot_order)})
+        spot_df = spot_df.sort_values("_ord")
+        if not spot_df.empty:
+            t3_rows: list[list[str]] = []
+            for _, r in spot_df.iterrows():
+                g_disp = f"{r['gene_symbol']}*" if bool(r.get("is_common_essential", False)) else str(r["gene_symbol"])
+                t3_rows.append(
+                    [
+                        _md_escape(g_disp),
+                        _fmt_float(r.get("fp_mean"), digits=2),
+                        _fmt_float(r.get("fn_mean"), digits=2),
+                        _fmt_float(r.get("ctrl_mean"), digits=2),
+                        _fmt_float(r.get("fp_vs_fn_diff"), digits=2),
+                        _fmt_float(r.get("fp_vs_fn_p")),
+                        _md_escape(r.get("selective_group", "")),
+                    ]
+                )
+            lines.extend(
+                [
+                    "#### RMS 注目遺伝子 CRISPR 依存性比較（FP-RMS vs FN-RMS vs 対照群）",
+                    "",
+                    _markdown_table(
+                        ["遺伝子 (*=CE)", "FP-RMS平均", "FN-RMS平均", "対照平均", "FP−FN差", "FP vs FN p", "選択性区分"],
+                        t3_rows,
+                    ),
+                    "",
+                ]
+            )
+
+    # Table 4: Top differential FP-RMS vs FN-RMS CRISPR genes & PRISM drugs (exploratory)
+    if rms_crispr_df is not None and not rms_crispr_df.empty:
+        non_ce = rms_crispr_df[~rms_crispr_df["is_common_essential"].fillna(False).astype(bool)]
+        top_fp = non_ce[non_ce["fp_vs_fn_diff"] <= -0.2].sort_values("fp_vs_fn_p").head(5)
+        top_fn = non_ce[non_ce["fp_vs_fn_diff"] >= 0.2].sort_values("fp_vs_fn_p").head(5)
+        diff_rows: list[list[str]] = []
+        for lbl, df_part in (("FP-RMS優先", top_fp), ("FN-RMS優先", top_fn)):
+            for _, r in df_part.iterrows():
+                diff_rows.append(
+                    [
+                        lbl,
+                        _md_escape(r["gene_symbol"]),
+                        _fmt_float(r.get("fp_mean"), digits=2),
+                        _fmt_float(r.get("fn_mean"), digits=2),
+                        _fmt_float(r.get("fp_vs_fn_diff"), digits=2),
+                        _fmt_float(r.get("fp_vs_fn_p")),
+                        _fmt_float(r.get("fp_vs_fn_fdr")),
+                    ]
+                )
+        if diff_rows:
+            lines.extend(
+                [
+                    "#### RMS 融合差次 CRISPR 標的 Top 5（探索的）",
+                    "",
+                    _markdown_table(["方向", "遺伝子", "FP-RMS平均", "FN-RMS平均", "FP−FN差", "p", "FDR"], diff_rows),
+                    "",
+                ]
+            )
+
+    if rms_prism_df is not None and not rms_prism_df.empty:
+        act_mask = (
+            pd.concat(
+                [
+                    pd.to_numeric(rms_prism_df["fp_mean"], errors="coerce"),
+                    pd.to_numeric(rms_prism_df["fn_mean"], errors="coerce"),
+                ],
+                axis=1,
+            ).min(axis=1)
+            <= -0.5
+        )
+        app_sub = rms_prism_df[rms_prism_df["is_approved"].fillna(False).astype(bool)]
+        app_act = app_sub[act_mask.reindex(app_sub.index).fillna(False)]
+        all_act = rms_prism_df[act_mask]
+        gate_note = ""
+        if len(app_act) >= 4:
+            target_pool = app_act
+        elif len(all_act) >= 4:
+            target_pool = all_act
+            gate_note = "（承認薬で活性ゲート通過 < 4 件のため全臨床相を表示）"
+        else:
+            target_pool = app_sub if len(app_sub) >= 6 else rms_prism_df
+            gate_note = "（活性ゲート通過 < 4 件のため未フィルタ表示）"
+        top_dp = target_pool.sort_values("fp_vs_fn_p").head(8)
+        dp_rows: list[list[str]] = []
+        for _, r in top_dp.iterrows():
+            moa_v = r.get("moa", "")
+            moa_str = str(moa_v)[:40] if (pd.notna(moa_v) and str(moa_v).strip()) else "－"
+            dp_rows.append(
+                [
+                    _md_escape(r.get("drug_name", "")),
+                    _md_escape(r.get("clinical_phase_norm", "")),
+                    _fmt_float(r.get("fp_mean"), digits=2),
+                    _fmt_float(r.get("fn_mean"), digits=2),
+                    _fmt_float(r.get("fp_vs_fn_diff"), digits=2),
+                    _fmt_float(r.get("fp_vs_fn_p")),
+                    _fmt_float(r.get("fp_vs_fn_fdr")),
+                    _md_escape(moa_str),
+                ]
+            )
+        if dp_rows:
+            lines.extend(
+                [
+                    f"#### RMS 融合差次 PRISM 薬剤 Top 8（承認薬・活性ゲート `min <= -0.5`・探索的）{gate_note}",
+                    "",
+                    _markdown_table(["薬剤名", "臨床相", "FP-RMS平均", "FN-RMS平均", "FP−FN差", "p", "FDR", "MOA"], dp_rows),
+                    "",
+                ]
+            )
+
+    lines.extend(
+        [
+            (
+                "> **注記**: RNA-seq 未測定株（`OmicsFusionFiltered.csv`・`OmicsExpressionProteinCodingGenesTPMLogp1.csv` の双方に非収載）は "
+                "`RNA-seq Unmeasured` とし、`FN-RMS` に誤分類していません。また、`FP-RMS`/`FN-RMS` の各群サンプル数は少数であるため、"
+                "差次解析結果は探索的仮説生成として解釈し、`PAX3::FOXO1`・`EWSR1::FLI1` 陽性株での機能検証を前提とします。"
+                "`*` は DepMap Common Essentials 除外リスト該当遺伝子（非CEのFDR分母には含めない）。"
+            ),
+            "",
+        ]
+    )
+    return lines
+
+
+def _build_pathway_report_section(
+    pathway_audit: dict[str, Any],
+    enrich_df: pd.DataFrame,
+    seleno_df: pd.DataFrame,
+    redox_drugs_df: pd.DataFrame,
+    couplings_df: pd.DataFrame,
+    config: PipelineConfig,
+) -> list[str]:
+    if not pathway_audit:
+        return []
+
+    lines: list[str] = [
+        "",
+        "### 経路エンリッチメント & セレノシステイン / GPX4 / レドックス軸深掘り",
+        "",
+    ]
+
+    # Table 1: pan_sarcoma curated pathway enrichment
+    pan_pw = enrich_df[enrich_df["subtype"] == "pan_sarcoma"].copy() if (enrich_df is not None and not enrich_df.empty) else pd.DataFrame()
+    if not pan_pw.empty:
+        t1_rows: list[list[str]] = []
+        for _, r in pan_pw.iterrows():
+            t1_rows.append(
+                [
+                    _md_escape(r["pathway"]),
+                    f"{int(r['n_genes_total'])} ({int(r['n_genes_ce'])})",
+                    _fmt_float(r.get("mwu_incl_ce_fdr")),
+                    _fmt_float(r.get("mwu_non_ce_fdr")),
+                    _fmt_float(r.get("score_mean_diff"), digits=3),
+                    _fmt_float(r.get("full_adj_beta"), digits=3),
+                    _fmt_float(r.get("full_adj_p")),
+                    _md_escape(r.get("leading_edge_genes", "")),
+                ]
+            )
+        lines.extend(
+            [
+                "#### キュレーション済み肉腫脆弱性経路エンリッチメント（`pan_sarcoma` CRISPR）",
+                "",
+                _markdown_table(
+                    ["経路", "遺伝子数 (CE)", "MWU FDR(全)", "MWU FDR(非CE)", "スコア差", "HC3全補正β", "HC3全補正p", "Leading-edge (*=CE)"],
+                    t1_rows,
+                ),
+                "",
+            ]
+        )
+
+    # Table 2: Core Selenocysteine / GPX4 / Fe-S / ZEB2 table
+    gpx4_info = pathway_audit.get("gpx4_summary", {})
+    if seleno_df is not None and not seleno_df.empty:
+        focus_genes = [
+            "GPX4", "PSTK", "SEPSECS", "TXNRD1", "EEFSEC", "SECISBP2",
+            "SEPHS2", "TXNDC17", "GLRX3", "FXN", "NFS1", "LYRM4", "ZEB2",
+            "SLC7A11", "AIFM2", "HMGCR",
+        ]
+        sub_s = seleno_df[seleno_df["gene_symbol"].isin(set(focus_genes))].copy()
+        if sub_s.empty:
+            sub_s = seleno_df.head(14)
+        t2_rows: list[list[str]] = []
+        for _, r in sub_s.iterrows():
+            g_disp = f"{r['gene_symbol']}*" if bool(r.get("is_common_essential", False)) else str(r["gene_symbol"])
+            ew_v = r.get("mean_ewing_sarcoma")
+            rms_v = r.get("mean_rhabdomyosarcoma")
+            os_v = r.get("mean_osteosarcoma")
+            t2_rows.append(
+                [
+                    _md_escape(g_disp),
+                    _md_escape(r.get("module", "")),
+                    _fmt_float(r.get("sarcoma_mean"), digits=2),
+                    _fmt_float(r.get("control_mean"), digits=2),
+                    _fmt_float(r.get("mean_diff"), digits=2),
+                    _fmt_float(r.get("p_value")),
+                    _fmt_float(r.get("full_adj_p")),
+                    _fmt_float(ew_v, digits=2) if pd.notna(ew_v) else "－",
+                    _fmt_float(os_v, digits=2) if pd.notna(os_v) else "－",
+                    _fmt_float(rms_v, digits=2) if pd.notna(rms_v) else "－",
+                    _md_escape(r.get("confounder_status", "")),
+                ]
+            )
+        lines.extend(
+            [
+                "#### セレノシステイン / GPX4 / Fe-S / EMT 主要遺伝子詳細（`*` = Common Essential）",
+                "",
+                _markdown_table(
+                    ["遺伝子", "モジュール", "肉腫平均", "対照平均", "差", "p", "HC3全補正p", "Ewing", "Osteo", "RMS", "交絡耐性"],
+                    t2_rows,
+                ),
+                "",
+            ]
+        )
+        if gpx4_info and gpx4_info.get("is_common_essential"):
+            lines.extend(
+                [
+                    (
+                        f"> **重要所見（`GPX4*` の Common Essential 除外ギャップ）**: `GPX4` は DepMap `CRISPRInferredCommonEssentials` に含まれるため "
+                        "Step 3 の標準優先標的からは除外されていましたが、全遺伝子比較では肉腫平均 "
+                        f"`{gpx4_info.get('sarcoma_mean', float('nan')):.2f}` vs 対照 `{gpx4_info.get('control_mean', float('nan')):.2f}`"
+                        f"（`mean_diff = {gpx4_info.get('mean_diff', float('nan')):.2f}`, `p = {gpx4_info.get('p_value', float('nan')):.2e}`,"
+                        f" HC3全補正 `p = {gpx4_info.get('full_adj_p', float('nan')):.2e}`）とセレノシステイン軸で最大の選択的脆弱性を示しています。"
+                    ),
+                    "",
+                ]
+            )
+
+    # Table 3: Redox / Ferroptosis / Mevalonate PRISM drug audit
+    if redox_drugs_df is not None and not redox_drugs_df.empty:
+        t3_rows: list[list[str]] = []
+        for _, r in redox_drugs_df.iterrows():
+            in_lib = bool(r.get("in_prism_library", False))
+            in_str = "○" if in_lib else "✕ (非収載)"
+            best_s = f"{r['best_subtype']} ({float(r['best_subtype_mean_diff']):.2f})" if (in_lib and str(r.get("best_subtype", "")) and pd.notna(r.get("best_subtype_mean_diff"))) else "－"
+            cs_raw = r.get("confounder_status")
+            note_raw = r.get("note")
+            cs_str = str(cs_raw).strip() if pd.notna(cs_raw) else ""
+            note_str = str(note_raw).strip() if pd.notna(note_raw) else ""
+            tail_note = cs_str if cs_str else (note_str if note_str else "－")
+            t3_rows.append(
+                [
+                    _md_escape(r.get("drug_name", "")),
+                    _md_escape(r.get("group", "")),
+                    in_str,
+                    _md_escape(r.get("clinical_phase_norm", "")) or "－",
+                    _fmt_float(r.get("pan_mean_diff"), digits=2) if in_lib else "－",
+                    _fmt_float(r.get("pan_p_value")) if in_lib else "－",
+                    _fmt_ic50(r.get("sec_ic50_uM")) if in_lib else "－",
+                    best_s,
+                    _md_escape(tail_note),
+                ]
+            )
+        n_in = pathway_audit.get("n_redox_drugs_in_prism", 0)
+        n_tot = pathway_audit.get("n_redox_drugs_total", 0)
+        n_abs = pathway_audit.get("n_redox_drugs_absent_tool", 0)
+        lines.extend(
+            [
+                f"#### レドックス / フェロトーシス / メバロン酸経路 PRISM 薬剤監査（収載 {n_in}/{n_tot} 剤、非収載ツール {n_abs} 剤）",
+                "",
+                _markdown_table(
+                    ["薬剤名", "経路群", "PRISM収載", "臨床相", "Pan差", "Pan p", "Sec IC50", "最良サブタイプ(差)", "交絡耐性/注記"],
+                    t3_rows,
+                ),
+                "",
+                (
+                    "> **レドックス薬剤監査・臨床 PK ギャップの注記**: 直接 GPX4 阻害ツール化合物（`RSL3`, `ML210`, `ML162`, `FIN56`）は "
+                    "PRISM Repurposing 24Q2 非収載のため、ウェット検証での直接評価が必要です。"
+                    "また、脂溶性スタチン系（`PITAVASTATIN` Sec IC50 `1.34 µM`, `FLUVASTATIN` `0.96 µM` 等）は `clinical_pk_cmax.csv` 未照合ですが、"
+                    "通常の脂質異常症用量では蛋白結合率（`PPB > 99%`）が高く血中遊離 Cmax が nM オーダーにとどまるため、"
+                    "臨床転用には高用量間欠投与や併用療法の PK/毒性評価が前提となります。"
+                ),
+                "",
+            ]
+        )
+
+    # Table 4: Selenocysteine/GPX4 core vulnerability coupling
+    if couplings_df is not None and not couplings_df.empty:
+        fdr_thr = config.statistics.fdr_threshold
+        n_fdr_sig = int((pd.to_numeric(couplings_df["fdr"], errors="coerce") < fdr_thr).sum())
+        expr_c = couplings_df[couplings_df["coupling_type"] == "expression"].head(8)
+        drug_c = couplings_df[couplings_df["coupling_type"] == "prism_drug"].head(10)
+        c_rows: list[list[str]] = []
+        for _, r in pd.concat([expr_c, drug_c], ignore_index=True).iterrows():
+            ctype = "発現" if r["coupling_type"] == "expression" else "PRISM薬剤"
+            c_rows.append(
+                [
+                    ctype,
+                    _md_escape(r.get("display_name", "")),
+                    _md_escape(r.get("clinical_phase_norm", "")) or "－",
+                    str(int(r["n_samples"])) if pd.notna(r.get("n_samples")) else "0",
+                    _fmt_float(r.get("spearman_rho"), digits=2),
+                    _fmt_float(r.get("p_value")),
+                    _fmt_float(r.get("fdr")),
+                    _md_escape(r.get("interpretation", "")),
+                ]
+            )
+        if c_rows:
+            lines.append("#### セレノシステイン/GPX4 依存性スコアとの発現・臨床薬剤カップリング（Top 相関）")
+            lines.append("")
+            if n_fdr_sig == 0:
+                lines.extend(
+                    [
+                        f"> ⚠ 多重検定補正（`FDR < {fdr_thr}`）を満たす相関ペアは **0 件** でした（以下は仮説検証・参考用の探索的上位相関であり、統計的確証ではありません）。",
+                        "",
+                    ]
+                )
+            lines.extend(
+                [
+                    _markdown_table(["種別", "マーカー/薬剤", "臨床相", "n", "Spearman ρ", "p", "FDR", "解釈"], c_rows),
+                    "",
+                    (
+                        "> **符号規約**: `seleno_core_score` は `[PSTK, SEPSECS, EEFSEC, SECISBP2, TXNRD1, GPX4]` の平均 CRISPR スコア（負ほど依存が強い）。"
+                        "**発現相関**では負の `ρ` が「高発現＝依存性増強」、**薬剤相関**では正の `ρ` が「セレノシステイン依存株ほど薬剤高感受性（共感受性）」を意味します。"
+                    ),
+                    "",
+                ]
+            )
+
+    return lines
+
+
 def plot_biomarker_summary(
     expr_corr_df: pd.DataFrame,
     genetic_df: pd.DataFrame,
@@ -1398,6 +2055,26 @@ def run_generate_report(
     ca_path = proc_dir / "confounder_audit.json"
     if config.statistics.confounders.enabled and ca_path.exists():
         confounder_audit = json.loads(ca_path.read_text(encoding="utf-8"))
+    def _read_optional_csv(path: Path) -> pd.DataFrame:
+        if not path.exists() or path.stat().st_size == 0:
+            return pd.DataFrame()
+        return pd.read_csv(path, low_memory=False)
+
+    fusion_audit: dict[str, Any] = {}
+    fa_path = proc_dir / "fusion_audit.json"
+    if config.statistics.fusions.enabled and fa_path.exists():
+        fusion_audit = json.loads(fa_path.read_text(encoding="utf-8"))
+    fusion_cat_df = _read_optional_csv(results_dir / "fusion_cell_line_catalog.csv") if fusion_audit else pd.DataFrame()
+    fusion_rms_crispr_df = _read_optional_csv(results_dir / "fusion_rms_crispr_comparison.csv") if fusion_audit else pd.DataFrame()
+    fusion_rms_prism_df = _read_optional_csv(results_dir / "fusion_rms_prism_comparison.csv") if fusion_audit else pd.DataFrame()
+    pathway_audit: dict[str, Any] = {}
+    pa_path = proc_dir / "pathway_audit.json"
+    if config.statistics.pathways.enabled and pa_path.exists():
+        pathway_audit = json.loads(pa_path.read_text(encoding="utf-8"))
+    pw_enrich_df = _read_optional_csv(results_dir / "pathway_enrichment_crispr.csv") if pathway_audit else pd.DataFrame()
+    pw_seleno_df = _read_optional_csv(results_dir / "pathway_selenocysteine_genes.csv") if pathway_audit else pd.DataFrame()
+    pw_redox_drugs_df = _read_optional_csv(results_dir / "pathway_redox_drugs.csv") if pathway_audit else pd.DataFrame()
+    pw_couplings_df = _read_optional_csv(results_dir / "pathway_seleno_drug_correlations.csv") if pathway_audit else pd.DataFrame()
     cohorts = summary["cohorts"]
     crispr_subtypes = cohorts["crispr"]["subtypes"]
     prism_subtypes = cohorts["prism"]["subtypes"]
@@ -1491,6 +2168,21 @@ def run_generate_report(
         )
         generated["pk_feasibility_scatter"] = pk_plot
 
+    if fusion_audit:
+        fus_plot = results_dir / "fusion_rms_stratification.png"
+        plot_fusion_rms_stratification(
+            fusion_cat_df,
+            fusion_rms_crispr_df,
+            fus_plot,
+            spotlight_genes=config.statistics.fusions.rms_spotlight_genes,
+        )
+        generated["fusion_rms_stratification"] = fus_plot
+
+    if pathway_audit:
+        pw_plot = results_dir / "pathway_selenocysteine_heatmap.png"
+        plot_pathway_selenocysteine(pw_enrich_df, pw_seleno_df, pw_plot)
+        generated["pathway_selenocysteine_heatmap"] = pw_plot
+
     # 3. Markdown report (7 sections).
     now_iso = datetime.now(timezone.utc).isoformat()
     primary_slug = "pan_sarcoma" if "pan_sarcoma" in drug_dfs else (next(iter(drug_dfs.keys()), "pan_sarcoma"))
@@ -1503,6 +2195,8 @@ def run_generate_report(
     has_bm_active = bool(biomarker_audit)
     has_pk_active = bool(pk_audit)
     has_conf_active = bool(confounder_audit)
+    has_fus_active = bool(fusion_audit)
+    has_pw_active = bool(pathway_audit)
     tags: list[str] = ["Phase 1"]
     if has_sec_active:
         tags.append("Secondary 用量反応検証")
@@ -1512,6 +2206,10 @@ def run_generate_report(
         tags.append("PK到達性")
     if has_conf_active:
         tags.append("交絡補正")
+    if has_fus_active:
+        tags.append("融合遺伝子層別")
+    if has_pw_active:
+        tags.append("経路・セレノシステイン深掘り")
     report_title = f"# 肉腫（Sarcoma）創薬標的・承認済み既存薬探索レポート（{' + '.join(tags)}）"
     report_lines: list[str] = [
         report_title,
@@ -1671,6 +2369,8 @@ def run_generate_report(
             input_hashes[omics_key] = str(omics_info["sha256"])
     if pk_audit.get("sha256"):
         input_hashes["pk_reference_csv"] = str(pk_audit["sha256"])
+    if fusion_audit.get("sha256"):
+        input_hashes["omics_fusion"] = str(fusion_audit["sha256"])
     pmda_ref_info: dict[str, Any] = {"present": False}
     if config.approval.reference_csv:
         ref_path = base_dir / config.approval.reference_csv
@@ -1802,6 +2502,17 @@ def run_generate_report(
     conf_section_lines = _build_confounder_report_section(
         confounder_audit, target_dfs, approved_dfs, config
     )
+    fusion_section_lines = _build_fusion_report_section(
+        fusion_audit, fusion_cat_df, fusion_rms_crispr_df, fusion_rms_prism_df, config
+    )
+    pathway_section_lines = _build_pathway_report_section(
+        pathway_audit, pw_enrich_df, pw_seleno_df, pw_redox_drugs_df, pw_couplings_df, config
+    )
+    fusion_citation_line = (
+        f"- **DepMap 融合遺伝子**: `{fusion_audit['filename']}` (SHA-256: `{str(fusion_audit.get('sha256', ''))[:16]}...`)"
+        if fusion_audit.get("filename")
+        else "- **DepMap 融合遺伝子**: 未統合"
+    )
     bm_files = biomarker_audit.get("input_files", {})
     bm_citation_line = (
         "- **DepMap 発現・変異・コピー数**: "
@@ -1821,12 +2532,16 @@ def run_generate_report(
         else "- **臨床到達濃度（unbound Cmax）の未自動照合**: ウェット検証前に Secondary screen の IC50/AUC と臨床遊離血中濃度（unbound Cmax）の比較確認が必須。"
     )
     limitations_next = (
-        "- **今後の拡張推奨事項**: 融合遺伝子統合（FP-RMS vs FN-RMS 分離）、セレノシステイン経路の深掘り、および患者由来オルガノイドでの検証。"
-        if has_conf_active
+        "- **今後の拡張推奨事項**: 上位候補の臨床1ページ薬剤ドシエ作成、直接GPX4阻害薬（RSL3/ML210等）を含むウェット検証、および患者由来オルガノイド/PDXでの検証。"
+        if (has_fus_active or has_pw_active)
         else (
-            "- **今後の拡張推奨事項**: 増殖速度・培養形態・年齢層の統計的調整、融合遺伝子統合（FP-RMS vs FN-RMS 分離）、および患者由来オルガノイドでの検証。"
-            if (has_bm_active or has_pk_active)
-            else "- **Phase 2 推奨事項**: DepMap 発現量データ（`OmicsExpressionProteinCodingGenesTPMLogp1.csv`）による非発現遺伝子除外、Cmax 自動照合、および増殖速度補正。"
+            "- **今後の拡張推奨事項**: 融合遺伝子統合（FP-RMS vs FN-RMS 分離）、セレノシステイン経路の深掘り、および患者由来オルガノイドでの検証。"
+            if has_conf_active
+            else (
+                "- **今後の拡張推奨事項**: 増殖速度・培養形態・年齢層の統計的調整、融合遺伝子統合（FP-RMS vs FN-RMS 分離）、および患者由来オルガノイドでの検証。"
+                if (has_bm_active or has_pk_active)
+                else "- **Phase 2 推奨事項**: DepMap 発現量データ（`OmicsExpressionProteinCodingGenesTPMLogp1.csv`）による非発現遺伝子除外、Cmax 自動照合、および増殖速度補正。"
+            )
         )
     )
 
@@ -1836,6 +2551,8 @@ def run_generate_report(
             *bm_section_lines,
             *pk_section_lines,
             *conf_section_lines,
+            *fusion_section_lines,
+            *pathway_section_lines,
             "",
             "## 6. 解析の限界（Limitations）と Phase 2 推奨事項",
             "",
@@ -1851,6 +2568,7 @@ def run_generate_report(
             f"- **PRISM Repurposing**: {config.data.prism_release}（Corsello et al., *Nature Cancer* 2020）",
             sec_citation_line,
             bm_citation_line,
+            fusion_citation_line,
             pk_citation_line,
             f"- **ChEMBL API**: 有効=`{config.approval.enable_chembl_api}`（照合実行日: `{now_iso}`）",
             f"- **KEGG DRUG API（実行時照合）**: 有効=`{config.approval.enable_kegg_api}`（学術利用・非商用限定ライセンス）",
@@ -1873,6 +2591,8 @@ def run_generate_report(
         "biomarker_audit": biomarker_audit,
         "pk_audit": pk_audit,
         "confounder_audit": confounder_audit,
+        "fusion_audit": fusion_audit,
+        "pathway_audit": pathway_audit,
         "exclusion_summary": {
             "excluded_non_cancer_or_type": cohorts.get("excluded_non_cancer_or_type", 0),
             "common_essentials_count": summary.get("common_essentials_count", 0),

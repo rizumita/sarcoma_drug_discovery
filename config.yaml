@@ -79,6 +79,16 @@ data:
       matrix_orientation: "models_x_features"
       id_column: "ModelID"
       sha256: null
+    omics_fusion:
+      filename: "OmicsFusionFiltered.csv"
+      url: "https://ndownloader.figshare.com/files/51065693"
+      required_columns:
+        - "ModelID"
+        - "FusionName"
+        - "LeftGene"
+        - "RightGene"
+        - "FFPM"
+      sha256: null
 
 cohort:
   sarcoma_lineages:
@@ -222,6 +232,34 @@ statistics:
       - "CDC20"
       - "NUSAP1"
       - "CENPF"
+  fusions:
+    enabled: true
+    min_ffpm: 0.0
+    min_samples_fusion_group: 3
+    min_samples_control: 20
+    rms_spotlight_genes:
+      - "PAX3"
+      - "FOXO1"
+      - "MYOD1"
+      - "MYCN"
+      - "ALK"
+      - "IGF1R"
+      - "FGFR4"
+      - "CDK4"
+      - "EMC2"
+      - "MMGT1"
+      - "ZEB2"
+      - "TXNRD1"
+      - "GPX4"
+      - "SEPHS2"
+  pathways:
+    enabled: true
+    min_pathway_genes: 3
+    min_corr_samples: 15
+    include_clinical_phases:
+      - "Approved"
+      - "Phase 3"
+      - "Phase 2"
 
 approval:
   reference_csv: "data/reference/pmda_approved.csv"

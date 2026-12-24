@@ -158,6 +158,7 @@ def fetch_all_data(
         ("omics_mutations_damaging", config.data.files.omics_mutations_damaging, False, True),
         ("omics_mutations_hotspot", config.data.files.omics_mutations_hotspot, False, True),
         ("omics_cn", config.data.files.omics_cn, False, True),
+        ("omics_fusion", config.data.files.omics_fusion, False, False),
     ]
 
     manifest: dict[str, dict[str, object]] = {}

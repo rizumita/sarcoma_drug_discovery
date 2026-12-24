@@ -59,7 +59,7 @@ uv run sarcoma-pipeline --config config.yaml --steps preprocess targets drugs re
 uv run sarcoma-pipeline --config config.yaml --steps fetch --force-fetch
 ```
 
-利用可能な `--steps`: `fetch`, `preprocess`, `targets`, `drugs`, `secondary`, `biomarkers`, `pk`, `confounders`, `report`
+利用可能な `--steps`: `fetch`, `preprocess`, `targets`, `drugs`, `secondary`, `biomarkers`, `pk`, `confounders`, `fusions`, `pathways`, `report`
 
 （任意）臨床到達濃度（`unbound Cmax`）参照テーブルは Liston & Davis (*Clin Cancer Res* 2017, `PMC5511563`) + FDA 添付文書補完から生成できます：
 
@@ -81,7 +81,9 @@ uv run pytest -v
 - `biomarker_expression_drug_correlations.csv`: 発現バイオマーカー（`SLFN11` 等）× 臨床薬感受性の相関解析（`biomarkers` 実行時）
 - `biomarker_genetic_drug_stratification.csv`: 遺伝子変異・コピー数バイオマーカー（`TP53`, `MDM2`, `RB1`, `CDKN2A`, `ATRX` 等）による臨床薬感受性層別化（`biomarkers` 実行時）
 - `volcano_targets_{subtype_slug}.png`, `volcano_drugs_{subtype_slug}.png`
-- `heatmap_targets.png`, `heatmap_drugs.png`, `biomarker_summary.png`, `pk_feasibility_scatter.png`
+- `heatmap_targets.png`, `heatmap_drugs.png`, `biomarker_summary.png`, `pk_feasibility_scatter.png`, `fusion_rms_stratification.png`, `pathway_selenocysteine_heatmap.png`
+- `fusion_cell_line_catalog.csv`, `fusion_rms_crispr_comparison.csv`, `fusion_rms_prism_comparison.csv`: 融合遺伝子カタログ・FP-RMS vs FN-RMS 層別化比較（`fusions` 実行時）
+- `pathway_enrichment_crispr.csv`, `pathway_selenocysteine_genes.csv`, `pathway_redox_drugs.csv`, `pathway_seleno_drug_correlations.csv`: キュレーション済み経路エンリッチメント・セレノシステイン/GPX4/Fe-S 深掘り・レドックス薬剤監査・依存性カップリング（`pathways` 実行時）
 - `report.md`: 臨床共有向けサマリーレポート（ポジティブコントロール確認・限界・引用情報含む）
 - `run_metadata.json`: 実行日時、`config.yaml` スナップショット、入力 SHA-256、除外件数、バージョン情報
 
@@ -90,5 +92,5 @@ uv run pytest -v
 - 対照群は非肉腫固形がん細胞株であり、**正常臓器毒性は評価対象外**です。
 - 肝代謝プロドラッグ（イホスファミド、シクロホスファミド、ダカルバジン等）は 2D 培養で偽陰性となり得ます。
 - 免疫療法・腫瘍微小環境依存薬・併用療法はスコープ外です。
-- 臨床到達濃度（unbound Cmax）の自動照合および遺伝子発現量（TPM）フィルタは Phase 1 スコープ外です。
+- 臨床 PK 評価はピーク遊離濃度（`unbound Cmax / IC50`）ベースであり、曝露動態（AUC・半減期・腫瘍内集積）および正常臓器毒性は自動評価対象外です（mRNA 発現検証は `biomarkers`、ピーク PK 照合は `pk` で実装済み）。
 - KEGG REST API（`enable_kegg_api`）は学術利用（非商用）限定のため既定で `false` です。

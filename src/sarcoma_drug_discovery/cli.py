@@ -10,6 +10,8 @@ from typing import Any, Sequence
 from sarcoma_drug_discovery.analyze_biomarkers import run_analyze_biomarkers
 from sarcoma_drug_discovery.analyze_confounders import run_analyze_confounders
 from sarcoma_drug_discovery.analyze_drugs import run_analyze_drugs
+from sarcoma_drug_discovery.analyze_fusions import run_analyze_fusions
+from sarcoma_drug_discovery.analyze_pathways import run_analyze_pathways
 from sarcoma_drug_discovery.analyze_pk import run_analyze_pk
 from sarcoma_drug_discovery.analyze_secondary import run_analyze_secondary
 from sarcoma_drug_discovery.analyze_targets import run_analyze_targets
@@ -27,6 +29,8 @@ ALL_STEPS = (
     "biomarkers",
     "pk",
     "confounders",
+    "fusions",
+    "pathways",
     "report",
 )
 
@@ -73,6 +77,10 @@ def run_pipeline(
             outputs["pk"] = run_analyze_pk(config, base_dir)
         elif step == "confounders":
             outputs["confounders"] = run_analyze_confounders(config, base_dir)
+        elif step == "fusions":
+            outputs["fusions"] = run_analyze_fusions(config, base_dir)
+        elif step == "pathways":
+            outputs["pathways"] = run_analyze_pathways(config, base_dir)
         elif step == "report":
             outputs["report"] = run_generate_report(
                 config,

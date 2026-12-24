@@ -393,3 +393,39 @@ def test_e2e_with_confounders_step_updates_csv_and_report(mock_workspace) -> Non
 
     meta = json.loads((root / "results" / "run_metadata.json").read_text(encoding="utf-8"))
     assert meta["confounder_audit"]["enabled"] is True
+
+
+def test_e2e_with_fusions_and_pathways_updates_outputs_and_report(mock_workspace) -> None:
+    root, cfg, info = mock_workspace
+    raw_dir = root / "data" / "raw"
+    fus_rows = [
+        {"ModelID": mid, "FusionName": "EWSR1--FLI1", "LeftGene": "EWSR1 (ENSG1)", "RightGene": "FLI1 (ENSG2)", "FFPM": 2.0}
+        for mid in info["ewing_ids"]
+    ]
+    pd.DataFrame(fus_rows).to_csv(raw_dir / "OmicsFusionFiltered.csv", index=False)
+    cfg.data.files.omics_fusion.filename = "OmicsFusionFiltered.csv"
+
+    run_pipeline(cfg, root, steps=("preprocess", "targets", "drugs", "fusions", "pathways", "report"))
+
+    assert (root / "results" / "fusion_cell_line_catalog.csv").exists()
+    assert (root / "results" / "fusion_rms_crispr_comparison.csv").exists()
+    assert (root / "results" / "fusion_rms_prism_comparison.csv").exists()
+    assert (root / "results" / "fusion_rms_stratification.png").exists()
+    assert (root / "results" / "pathway_enrichment_crispr.csv").exists()
+    assert (root / "results" / "pathway_selenocysteine_genes.csv").exists()
+    assert (root / "results" / "pathway_redox_drugs.csv").exists()
+    assert (root / "results" / "pathway_seleno_drug_correlations.csv").exists()
+    assert (root / "results" / "pathway_selenocysteine_heatmap.png").exists()
+
+    cat_df = pd.read_csv(root / "results" / "fusion_cell_line_catalog.csv")
+    ew_cat = cat_df[cat_df["ModelID"].isin(info["ewing_ids"])]
+    assert (ew_cat["primary_fusion_class"] == "EWSR1/FUS::ETS").all()
+
+    report_text = (root / "results" / "report.md").read_text(encoding="utf-8")
+    assert "融合遺伝子カタログ・妥当性検証" in report_text
+    assert "経路エンリッチメント & セレノシステイン / GPX4 / レドックス軸深掘り" in report_text
+
+    meta = json.loads((root / "results" / "run_metadata.json").read_text(encoding="utf-8"))
+    assert "omics_fusion" in meta["input_hashes"]
+    assert meta["fusion_audit"]["enabled"] is True
+    assert meta["pathway_audit"]["enabled"] is True
