@@ -379,12 +379,12 @@ def test_e2e_with_confounders_step_updates_csv_and_report(mock_workspace) -> Non
     assert "tech_adj_p" in t_pan.columns
     assert "full_adj_p" in t_pan.columns
     cdk4 = t_pan[t_pan["gene_symbol"] == "CDK4"].iloc[0]
-    assert cdk4["confounder_status"] == "Robust (Full-Adj)"
+    assert cdk4["confounder_status"] == "Robust (Full-Adj FDR)"
 
     app_df = pd.read_csv(root / "results" / "drug_candidates_approved_pan_sarcoma.csv", low_memory=False)
     assert "confounder_status" in app_df.columns
     palbo = app_df[app_df["drug_name"] == "palbociclib"].iloc[0]
-    assert palbo["confounder_status"] == "Robust (Full-Adj)"
+    assert palbo["confounder_status"] == "Robust (Full-Adj FDR)"
 
     report_text = (root / "results" / "report.md").read_text(encoding="utf-8")
     assert "交絡因子調整・感度分析サマリー（HC3 ロバスト OLS）" in report_text

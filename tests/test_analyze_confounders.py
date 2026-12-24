@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 import statsmodels.api as sm
 
 from sarcoma_drug_discovery.analyze_confounders import (
@@ -35,9 +36,9 @@ def test_fit_ols_hc3_batch_matches_statsmodels_exact() -> None:
     X_sm = np.column_stack([x_treat, Z_cov])
     for j in range(3):
         res = sm.OLS(Y[:, j], X_sm).fit(cov_type="HC3", use_t=True)
-        assert betas[j] == np.approx(float(res.params[0]), abs=1e-8) if hasattr(np, "approx") else abs(betas[j] - float(res.params[0])) < 1e-8
-        assert abs(ses[j] - float(res.bse[0])) < 1e-8
-        assert abs(ps[j] - float(res.pvalues[0])) < 1e-8
+        assert betas[j] == pytest.approx(float(res.params[0]), abs=1e-8)
+        assert ses[j] == pytest.approx(float(res.bse[0]), abs=1e-8)
+        assert ps[j] == pytest.approx(float(res.pvalues[0]), abs=1e-8)
 
 
 def test_confounder_analysis_separates_robust_ageshared_and_prolif_confounded() -> None:
@@ -60,7 +61,6 @@ def test_confounder_analysis_separates_robust_ageshared_and_prolif_confounded() 
     )
     is_sarc = np.array([1.0] * 20 + [0.0] * 50)
     is_ped = np.array([1.0 if a == "Pediatric" else 0.0 for a in age])
-    is_susp = np.array([1.0 if g == "Suspension" else 0.0 for g in growth])
 
     model_df = pd.DataFrame(
         {"ModelID": all_ids, "GrowthPattern": growth, "AgeCategory": age, "Sex": sex}
@@ -73,6 +73,7 @@ def test_confounder_analysis_separates_robust_ageshared_and_prolif_confounded() 
             "ROBUST_HIT": -1.5 * is_sarc + rng.normal(0.0, 0.25, len(all_ids)),
             "PROLIF_ARTIFACT": -1.4 * prolif_vals + rng.normal(0.0, 0.35, len(all_ids)),
             "AGE_SHARED": -1.5 * is_ped + rng.normal(0.0, 0.25, len(all_ids)),
+            "UNADJ_NOISE": rng.normal(0.0, 0.5, len(all_ids)),
             "POSITIVE_CTRL": 1.0 * is_sarc + rng.normal(0.0, 0.25, len(all_ids)),
         },
         index=all_ids,
@@ -83,19 +84,50 @@ def test_confounder_analysis_separates_robust_ageshared_and_prolif_confounded() 
     )
     base_res = pd.DataFrame(
         [
-            {"feature": "ROBUST_HIT", "mean_diff": -1.5},
-            {"feature": "PROLIF_ARTIFACT", "mean_diff": -1.4},
-            {"feature": "AGE_SHARED", "mean_diff": -1.5},
-            {"feature": "POSITIVE_CTRL", "mean_diff": 1.0},
+            {"feature": "ROBUST_HIT", "mean_diff": -1.5, "p_value": 1e-8},
+            {"feature": "PROLIF_ARTIFACT", "mean_diff": -1.4, "p_value": 1e-6},
+            {"feature": "AGE_SHARED", "mean_diff": -1.5, "p_value": 1e-6},
+            {"feature": "UNADJ_NOISE", "mean_diff": -0.05, "p_value": 0.70},
+            {"feature": "POSITIVE_CTRL", "mean_diff": 1.0, "p_value": 1e-5},
         ]
     )
     out = enrich_results_with_confounders(base_res, stats_df, key_col="feature", config=cfg)
     by_f = {r["feature"]: r for _, r in out.iterrows()}
 
-    assert by_f["ROBUST_HIT"]["confounder_status"] == "Robust (Full-Adj)"
+    assert by_f["ROBUST_HIT"]["confounder_status"] == "Robust (Full-Adj FDR)"
     assert by_f["PROLIF_ARTIFACT"]["confounder_status"] == "Confounded (Growth/Prolif)"
     assert by_f["AGE_SHARED"]["confounder_status"] == "Tech-Robust / Age-Shared"
+    assert by_f["UNADJ_NOISE"]["confounder_status"] == "Not Significant (Unadjusted)"
     assert by_f["POSITIVE_CTRL"]["confounder_status"] == "Not Evaluated"
+
+    # Also verify nominal-only full-adj hit gets separated from FDR hit.
+    nom_stats = pd.DataFrame(
+        [
+            {
+                "feature": "NOM_HIT",
+                "adj_n_sarcoma": 20,
+                "adj_n_control": 50,
+                "tech_adj_beta": -0.6,
+                "tech_adj_se": 0.15,
+                "tech_adj_p": 0.001,
+                "tech_adj_fdr": 0.02,
+                "full_adj_beta": -0.4,
+                "full_adj_se": 0.18,
+                "full_adj_p": 0.02,
+                "full_adj_fdr": 0.20,
+                "adherent_n_sarcoma": 12,
+                "adherent_mean_diff": -0.5,
+                "adherent_p": 0.01,
+            }
+        ]
+    )
+    nom_out = enrich_results_with_confounders(
+        pd.DataFrame([{"feature": "NOM_HIT", "mean_diff": -0.7, "p_value": 1e-4}]),
+        nom_stats,
+        key_col="feature",
+        config=cfg,
+    )
+    assert nom_out.iloc[0]["confounder_status"] == "Robust (Full-Adj Nominal)"
 
 
 def test_confounder_enrichment_is_idempotent_and_works_without_expression() -> None:
@@ -130,4 +162,4 @@ def test_confounder_enrichment_is_idempotent_and_works_without_expression() -> N
     out2 = enrich_results_with_confounders(out1, stats_df, key_col="feature", config=cfg)
     assert list(out1.columns) == list(out2.columns)
     assert out1.equals(out2)
-    assert out1.iloc[0]["confounder_status"] == "Robust (Full-Adj)"
+    assert out1.iloc[0]["confounder_status"] == "Robust (Full-Adj FDR)"

@@ -822,6 +822,7 @@ def _build_confounder_report_section(
     confounder_audit: dict[str, Any],
     target_dfs: dict[str, pd.DataFrame],
     approved_dfs: dict[str, pd.DataFrame],
+    config: PipelineConfig,
 ) -> list[str]:
     if not confounder_audit:
         return []
@@ -843,11 +844,14 @@ def _build_confounder_report_section(
                 continue
             pct_ped = f"{info['pct_pediatric']:.1f}%" if info.get("pct_pediatric") is not None else "－"
             pct_non = f"{info['pct_non_adherent']:.1f}%" if info.get("pct_non_adherent") is not None else "－"
+            n_tot = info.get("n", 0)
+            n_pr = info.get("n_with_prolif")
+            n_disp = f"{n_tot} ({n_pr})" if n_pr is not None else str(n_tot)
             bal_rows.append(
                 [
                     mod.upper(),
                     grp,
-                    str(info.get("n", 0)),
+                    n_disp,
                     _fmt_cov_mean_sd(info),
                     pct_ped,
                     pct_non,
@@ -859,12 +863,17 @@ def _build_confounder_report_section(
                 "#### 共変量バランス（増殖スコア・小児割合・非接着割合）",
                 "",
                 _markdown_table(
-                    ["モダリティ", "群", "n", "増殖スコア平均±SD", "小児割合", "非接着割合"],
+                    ["モダリティ", "群", "n (増殖n)", "増殖スコア平均±SD", "小児割合", "非接着割合"],
                     bal_rows,
                 ),
                 "",
             ]
         )
+
+    def _fmt_n_pair(r: pd.Series) -> str:
+        adj_n = int(r["adj_n_sarcoma"]) if pd.notna(r.get("adj_n_sarcoma")) else 0
+        adh_n = int(r["adherent_n_sarcoma"]) if pd.notna(r.get("adherent_n_sarcoma")) else 0
+        return f"{adj_n} ({adh_n})"
 
     # Table 2: Robustness of all Primary approved drugs & all CRISPR priority targets
     rob_rows: list[list[str]] = []
@@ -878,11 +887,13 @@ def _build_confounder_report_section(
                     "承認薬",
                     slug,
                     _md_escape(r.get("drug_name", "")),
+                    _fmt_n_pair(r),
                     _fmt_float(r.get("mean_diff")),
                     _fmt_float(r.get("tech_adj_beta")),
                     _fmt_float(r.get("tech_adj_p")),
                     _fmt_float(r.get("full_adj_beta")),
                     _fmt_float(r.get("full_adj_p")),
+                    _fmt_float(r.get("full_adj_fdr")),
                     _fmt_float(r.get("adherent_mean_diff")),
                     _md_escape(r.get("confounder_status", "")),
                 ]
@@ -899,11 +910,13 @@ def _build_confounder_report_section(
                     "優先標的",
                     slug,
                     _md_escape(r.get("gene_symbol", "")),
+                    _fmt_n_pair(r),
                     _fmt_float(r.get("mean_diff")),
                     _fmt_float(r.get("tech_adj_beta")),
                     _fmt_float(r.get("tech_adj_p")),
                     _fmt_float(r.get("full_adj_beta")),
                     _fmt_float(r.get("full_adj_p")),
+                    _fmt_float(r.get("full_adj_fdr")),
                     _fmt_float(r.get("adherent_mean_diff")),
                     _md_escape(r.get("confounder_status", "")),
                 ]
@@ -915,7 +928,7 @@ def _build_confounder_report_section(
                 "#### Primary 承認薬・CRISPR 優先標的の交絡耐性",
                 "",
                 _markdown_table(
-                    ["種別", "サブタイプ", "薬剤/遺伝子", "未補正diff", "技術補正β", "技術補正p", "全補正β", "全補正p", "接着株diff", "交絡耐性"],
+                    ["種別", "サブタイプ", "薬剤/遺伝子", "補正n (接着n)", "未補正diff", "技術補正β", "技術補正p", "全補正β", "全補正p", "全補正FDR", "接着株diff", "交絡耐性"],
                     rob_rows,
                 ),
                 "",
@@ -930,9 +943,13 @@ def _build_confounder_report_section(
                 f"> **交絡調整モデルの注記**: 不均一分散に頑健な HC3 標準誤差を用いた OLS により、"
                 f"**技術補正モデル（`tech_adj`）** は `GrowthPattern` + 増殖スコア（{n_pg} 細胞周期遺伝子の z-score 平均）、"
                 "**全補正モデル（`full_adj`）** はさらに `AgeCategory` + `Sex` を調整しています。"
-                f"両モデルとも負方向かつ `p < {rp}` なら **`Robust (Full-Adj)`**、"
+                f"両モデルとも負方向かつ `full_adj_fdr < {config.statistics.fdr_threshold}` なら **`Robust (Full-Adj FDR)`**、"
+                f"名目 `full_adj_p < {rp}` のみなら **`Robust (Full-Adj Nominal)`**、"
                 "技術補正のみ通過し年齢層等と共分散を共有する場合は **`Tech-Robust / Age-Shared`**、"
-                "技術補正で消失した場合は **`Confounded (Growth/Prolif)`** と分類しています。"
+                "未補正で有意だったにもかかわらず技術補正で消失した場合は **`Confounded (Growth/Prolif)`**、"
+                "元々未補正で非有意な背景特徴量は **`Not Significant (Unadjusted)`** と分類しています。"
+                "RNA-seq 欠損株は増殖スコア付き回帰から除外されるため、`補正n` が元コホート `n` より小さくなる場合があります"
+                "（特に `ewing_sarcoma` CRISPR 等）。また、増殖スコアに含まれる遺伝子（`TOP2A`, `TYMS`, `AURKA` 等）を標的とする薬剤では軽微な過剰補正バイアスが生じ得ます。"
             ),
             "",
         ]
@@ -1783,7 +1800,7 @@ def run_generate_report(
         pk_audit, approved_dfs, sec_summary_dfs, bm_expr_corr_df, bm_genetic_df
     )
     conf_section_lines = _build_confounder_report_section(
-        confounder_audit, target_dfs, approved_dfs
+        confounder_audit, target_dfs, approved_dfs, config
     )
     bm_files = biomarker_audit.get("input_files", {})
     bm_citation_line = (

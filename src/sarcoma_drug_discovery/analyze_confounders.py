@@ -401,19 +401,28 @@ def enrich_results_with_confounders(
     merged = clean_df.merge(join_df, on=key_col, how="left")
 
     robust_p = config.statistics.confounders.robust_p_threshold
+    fdr_thresh = config.statistics.fdr_threshold
+    has_unadj_p = "p_value" in merged.columns
     statuses: list[str] = []
     for _, r in merged.iterrows():
         md = pd.to_numeric(r.get("mean_diff"), errors="coerce")
+        unadj_p = pd.to_numeric(r.get("p_value"), errors="coerce") if has_unadj_p else np.nan
         tb = pd.to_numeric(r.get("tech_adj_beta"), errors="coerce")
         tp = pd.to_numeric(r.get("tech_adj_p"), errors="coerce")
         fb = pd.to_numeric(r.get("full_adj_beta"), errors="coerce")
         fp = pd.to_numeric(r.get("full_adj_p"), errors="coerce")
+        ffdr = pd.to_numeric(r.get("full_adj_fdr"), errors="coerce")
 
         if not (np.isfinite(md) and md < 0.0 and np.isfinite(tp) and np.isfinite(tb)):
             statuses.append("Not Evaluated")
+        elif has_unadj_p and np.isfinite(unadj_p) and unadj_p >= robust_p:
+            statuses.append("Not Significant (Unadjusted)")
         elif tb < 0.0 and tp < robust_p:
             if np.isfinite(fb) and np.isfinite(fp) and fb < 0.0 and fp < robust_p:
-                statuses.append("Robust (Full-Adj)")
+                if np.isfinite(ffdr) and ffdr < fdr_thresh:
+                    statuses.append("Robust (Full-Adj FDR)")
+                else:
+                    statuses.append("Robust (Full-Adj Nominal)")
             else:
                 statuses.append("Tech-Robust / Age-Shared")
         else:
@@ -426,10 +435,18 @@ def enrich_results_with_confounders(
 def _summarize_covariates(cov_df: pd.DataFrame, ids: list[str]) -> dict[str, Any]:
     sub = cov_df.reindex([m for m in ids if m in cov_df.index])
     if sub.empty:
-        return {"n": 0, "prolif_mean": None, "prolif_sd": None, "pct_pediatric": None, "pct_non_adherent": None}
+        return {
+            "n": 0,
+            "n_with_prolif": 0,
+            "prolif_mean": None,
+            "prolif_sd": None,
+            "pct_pediatric": None,
+            "pct_non_adherent": None,
+        }
     ps = pd.to_numeric(sub["proliferation_score"], errors="coerce").dropna()
     return {
         "n": int(len(sub)),
+        "n_with_prolif": int(len(ps)),
         "prolif_mean": float(ps.mean()) if not ps.empty else None,
         "prolif_sd": float(ps.std(ddof=1)) if len(ps) > 1 else None,
         "pct_pediatric": float((sub["age_group"] == "Pediatric").mean() * 100.0),
