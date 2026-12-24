@@ -99,7 +99,7 @@ def run_pipeline(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sarcoma-pipeline",
-        description="Sarcoma drug discovery & clinical-priority drug repurposing pipeline (Phase 1).",
+        description="Sarcoma drug discovery & clinical-priority drug repurposing pipeline (Phase 1 + Phase 2).",
     )
     parser.add_argument(
         "--config",

@@ -420,7 +420,13 @@ def _build_drug_table(df: pd.DataFrame) -> str:
         headers.extend(["技術補正p", "全補正p", "交絡耐性"])
     rows: list[list[str]] = []
     for _, r in df.iterrows():
-        ind = r.get("approved_indications") or r.get("indication") or ""
+        app_ind = r.get("approved_indications")
+        raw_ind = r.get("indication")
+        ind = (
+            str(app_ind).strip()
+            if pd.notna(app_ind) and str(app_ind).strip()
+            else (str(raw_ind).strip() if pd.notna(raw_ind) and str(raw_ind).strip() else "")
+        )
         row_cells = [
             _md_escape(r.get("drug_name", "")),
             _md_escape(r.get("tier", "")),

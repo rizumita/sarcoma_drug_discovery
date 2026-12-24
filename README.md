@@ -1,4 +1,4 @@
-# Sarcoma Drug Discovery Pipeline (Phase 1 - Clinical Priority Edition)
+# Sarcoma Drug Discovery Pipeline (Clinical Priority Edition — Phase 1 + Phase 2)
 
 DepMap および PRISM 公開オミクスデータセットを用い、ヒト肉腫（軟部肉腫・骨肉腫および主要サブタイプ）に特異的な以下2つを再現可能に探索・ランク付けする解析パイプラインです。
 
