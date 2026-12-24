@@ -288,3 +288,75 @@ def test_e2e_with_biomarkers_step_updates_targets_csv_and_report(mock_workspace)
     fli1_ew = t_ew[t_ew["gene_symbol"] == "FLI1"].iloc[0]
     assert fli1_ew["expr_validation_status"] == "expressed"
     assert bool(fli1_ew["is_validated_priority_target"]) is True
+
+
+def test_e2e_with_pk_step_updates_csv_plot_and_report(mock_workspace) -> None:
+    root, cfg, info = mock_workspace
+    sec_rows = []
+    for mid in info["ewing_ids"]:
+        sec_rows.append(
+            {
+                "broad_id": "BRD-CDK4INH",
+                "depmap_id": mid,
+                "screen_id": "MTS010",
+                "lower_limit": 0.05,
+                "r2": 0.85,
+                "auc": 0.30,
+                "ic50": 0.12,
+                "name": "palbociclib",
+                "passed_str_profiling": True,
+            }
+        )
+    for mid in info["ctrl_ids"][:15]:
+        sec_rows.append(
+            {
+                "broad_id": "BRD-CDK4INH",
+                "depmap_id": mid,
+                "screen_id": "HTS002",
+                "lower_limit": 0.85,
+                "r2": 0.4,
+                "auc": 0.90,
+                "ic50": 9.8,
+                "name": "palbociclib",
+                "passed_str_profiling": True,
+            }
+        )
+    pd.DataFrame(sec_rows).to_csv(root / "data" / "raw" / "secondary.csv", index=False)
+    cfg.data.files.prism_secondary.filename = "secondary.csv"
+
+    ref_dir = root / "data" / "reference"
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        [
+            {
+                "drug_name": "palbociclib",
+                "synonyms": "",
+                "dose_regimen": "125 mg QD",
+                "route": "PO",
+                "total_cmax_uM": 0.101,
+                "ppb_raw": "85%",
+                "fu_est": 0.15,
+                "is_fu_upper_bound": False,
+                "unbound_cmax_uM": 0.01515,
+                "source": "PMC5511563",
+                "notes": "",
+            }
+        ]
+    ).to_csv(ref_dir / "clinical_pk_cmax.csv", index=False)
+    cfg.pk.reference_csv = "data/reference/clinical_pk_cmax.csv"
+
+    run_pipeline(cfg, root, steps=("preprocess", "targets", "drugs", "secondary", "pk", "report"))
+
+    app_df = pd.read_csv(root / "results" / "drug_candidates_approved_pan_sarcoma.csv")
+    assert "pk_feasibility_tier" in app_df.columns
+    palbo = app_df[app_df["drug_name"] == "palbociclib"].iloc[0]
+    assert palbo["pk_feasibility_tier"] == "Unlikely (<0.25x)"
+
+    assert (root / "results" / "pk_feasibility_scatter.png").exists()
+    report_text = (root / "results" / "report.md").read_text(encoding="utf-8")
+    assert "臨床到達濃度（unbound Cmax）& PK 実現性評価サマリー" in report_text
+    assert "PK実現性" in report_text
+
+    meta = json.loads((root / "results" / "run_metadata.json").read_text(encoding="utf-8"))
+    assert "pk_reference_csv" in meta["input_hashes"]
+    assert meta["pk_audit"]["reference_csv"] == "data/reference/clinical_pk_cmax.csv"

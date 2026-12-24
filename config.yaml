@@ -237,6 +237,11 @@ positive_controls:
       - "MDM2"
       - "CDK4"
 
+pk:
+  reference_csv: "data/reference/clinical_pk_cmax.csv"
+  reachable_ratio_min: 1.0
+  borderline_ratio_min: 0.25
+
 report:
   top_approved_n: 20
   top_targets_n: 20

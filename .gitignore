@@ -17,6 +17,8 @@ data/cache/
 data/processed/
 data/reference/pmda_approved.csv
 data/reference/pmda_reference_metadata.json
+data/reference/clinical_pk_cmax.csv
+data/reference/pk_reference_metadata.json
 results/
 
 # OS / Editor

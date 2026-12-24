@@ -361,4 +361,10 @@ PRISM 薬剤感受性データに対し Step 3 と同一の統計手法・符号
 - CLI ステップ: `--steps biomarkers`
 - 監査ログ・可視化: `data/processed/biomarker_audit.json`, `results/biomarker_summary.png`
 
+### Step 4e: 臨床 PK（unbound Cmax）照合と PK 実現性評価 (`src/sarcoma_drug_discovery/build_pk_reference.py`, `src/sarcoma_drug_discovery/analyze_pk.py`)
+- `sarcoma-build-pk-ref` により Liston & Davis (*Clin Cancer Res* 2017, `PMC5511563`) Table 1/2/4 および FDA 添付文書・Phase 1 臨床 PK 補完から `data/reference/clinical_pk_cmax.csv` を生成する。
+- `pk_unbound_cmax_uM / sec_ic50_sarcoma_median_uM` 比で **Reachable (>=1x)** / **Borderline (0.25-1x)** / **Unlikely (<0.25x)** を判定し、PPB 下限表記（`>99%` 等）は `Upper Bound`、右打ち切り `IC50 > 10 µM` は `Inactive in Secondary (>10 uM)` として保守的に保護する。
+- CLI ステップ: `--steps pk`
+- 監査ログ・可視化: `data/processed/pk_audit.json`, `results/pk_feasibility_scatter.png`
+
 

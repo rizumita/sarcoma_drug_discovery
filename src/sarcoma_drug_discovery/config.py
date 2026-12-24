@@ -289,6 +289,14 @@ class PositiveControlsConfig(BaseModel):
     )
 
 
+class PkConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reference_csv: str | None = None
+    reachable_ratio_min: float = Field(default=1.0, gt=0.0)
+    borderline_ratio_min: float = Field(default=0.25, gt=0.0)
+
+
 class ReportConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -307,6 +315,7 @@ class PipelineConfig(BaseModel):
     statistics: StatisticsConfig = Field(default_factory=StatisticsConfig)
     approval: ApprovalConfig = Field(default_factory=ApprovalConfig)
     positive_controls: PositiveControlsConfig = Field(default_factory=PositiveControlsConfig)
+    pk: PkConfig = Field(default_factory=PkConfig)
     report: ReportConfig = Field(default_factory=ReportConfig)
 
 

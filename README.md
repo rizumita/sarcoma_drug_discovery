@@ -59,7 +59,13 @@ uv run sarcoma-pipeline --config config.yaml --steps preprocess targets drugs re
 uv run sarcoma-pipeline --config config.yaml --steps fetch --force-fetch
 ```
 
-利用可能な `--steps`: `fetch`, `preprocess`, `targets`, `drugs`, `secondary`, `biomarkers`, `report`
+利用可能な `--steps`: `fetch`, `preprocess`, `targets`, `drugs`, `secondary`, `biomarkers`, `pk`, `report`
+
+（任意）臨床到達濃度（`unbound Cmax`）参照テーブルは Liston & Davis (*Clin Cancer Res* 2017, `PMC5511563`) + FDA 添付文書補完から生成できます：
+
+```bash
+uv run sarcoma-build-pk-ref --config config.yaml
+```
 
 ## テスト
 
@@ -75,7 +81,7 @@ uv run pytest -v
 - `biomarker_expression_drug_correlations.csv`: 発現バイオマーカー（`SLFN11` 等）× 臨床薬感受性の相関解析（`biomarkers` 実行時）
 - `biomarker_genetic_drug_stratification.csv`: 遺伝子変異・コピー数バイオマーカー（`TP53`, `MDM2`, `RB1`, `CDKN2A`, `ATRX` 等）による臨床薬感受性層別化（`biomarkers` 実行時）
 - `volcano_targets_{subtype_slug}.png`, `volcano_drugs_{subtype_slug}.png`
-- `heatmap_targets.png`, `heatmap_drugs.png`, `biomarker_summary.png`
+- `heatmap_targets.png`, `heatmap_drugs.png`, `biomarker_summary.png`, `pk_feasibility_scatter.png`
 - `report.md`: 臨床共有向けサマリーレポート（ポジティブコントロール確認・限界・引用情報含む）
 - `run_metadata.json`: 実行日時、`config.yaml` スナップショット、入力 SHA-256、除外件数、バージョン情報
 

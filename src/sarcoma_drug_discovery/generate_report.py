@@ -337,8 +337,51 @@ def _fmt_ic50(val: object, min_dose_uM: float = 0.00061, max_dose_uM: float = 10
     return f"{v:.2f}"
 
 
+def _fmt_unbound_cmax(val: object, is_upper_bound: bool = False) -> str:
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return "NA"
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return "NA"
+    if not np.isfinite(v):
+        return "NA"
+    prefix = "<=" if is_upper_bound else ""
+    if v < 0.01 and v > 0.0:
+        return f"{prefix}{v:.4f}"
+    if v < 1.0:
+        return f"{prefix}{v:.3f}"
+    return f"{prefix}{v:.2f}"
+
+
+def _fmt_cmax_ratio(val: object, bound_type: object = "") -> str:
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return "－"
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return "－"
+    if not np.isfinite(v):
+        return "－"
+    bt = str(bound_type or "").strip()
+    if bt == "right_censored_upper_bound":
+        prefix = "<"
+    elif bt == "fu_upper_bound":
+        prefix = "<="
+    elif bt == "left_censored_lower_bound":
+        prefix = ">="
+    else:
+        prefix = ""
+    if v < 0.01 and v > 0.0:
+        return f"{prefix}{v:.3f}x"
+    if v < 1.0:
+        return f"{prefix}{v:.2f}x"
+    return f"{prefix}{v:.1f}x"
+
+
 def _build_drug_table(df: pd.DataFrame) -> str:
     has_sec = "sec_ic50_sarcoma_median_uM" in df.columns
+    has_pk = "pk_unbound_cmax_uM" in df.columns
     headers = [
         "薬剤名",
         "Tier",
@@ -358,6 +401,8 @@ def _build_drug_table(df: pd.DataFrame) -> str:
     ]
     if has_sec:
         headers.extend(["Sec AUC差", "Sec IC50(µM)", "IC50選択性", "Sec R²", "用量反応検証"])
+    if has_pk:
+        headers.extend(["遊離Cmax(µM)", "Cmax/IC50", "PK実現性"])
     rows: list[list[str]] = []
     for _, r in df.iterrows():
         ind = r.get("approved_indications") or r.get("indication") or ""
@@ -395,8 +440,260 @@ def _build_drug_table(df: pd.DataFrame) -> str:
                         val_str,
                     ]
                 )
+        if has_pk:
+            is_upper = bool(r.get("pk_is_fu_upper_bound", False)) if pd.notna(r.get("pk_is_fu_upper_bound")) else False
+            row_cells.extend(
+                [
+                    _fmt_unbound_cmax(r.get("pk_unbound_cmax_uM"), is_upper_bound=is_upper),
+                    _fmt_cmax_ratio(r.get("pk_unbound_cmax_to_ic50_ratio"), r.get("pk_ic50_bound_type")),
+                    _md_escape(r.get("pk_feasibility_tier", "")),
+                ]
+            )
         rows.append(row_cells)
     return _markdown_table(headers, rows)
+
+
+_PK_TIER_ORDER = {
+    "Reachable": 0,
+    "Borderline": 1,
+    "Unlikely": 2,
+    "Inactive": 3,
+    "IC50 Unmeasured": 4,
+    "PK Incomplete": 5,
+    "Unmatched": 6,
+}
+
+
+def _pk_sort_rank(tier_str: object) -> int:
+    s = str(tier_str or "").strip()
+    for prefix, rank in _PK_TIER_ORDER.items():
+        if s.startswith(prefix):
+            return rank
+    return 9
+
+
+def _collect_pk_priority_rows(
+    approved_dfs: dict[str, pd.DataFrame],
+    sec_summary_dfs: dict[str, pd.DataFrame],
+    bm_expr_df: pd.DataFrame,
+    bm_gen_df: pd.DataFrame,
+) -> list[dict[str, Any]]:
+    """Collect deduplicated PK-matched priority candidates across Primary, Secondary FDR, and Biomarker hits."""
+    rows: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(label: str, r: pd.Series) -> None:
+        if "pk_feasibility_tier" not in r.index:
+            return
+        tier = str(r.get("pk_feasibility_tier", "") or "").strip()
+        if not tier or tier == "Unmatched":
+            return
+        dname = str(r.get("drug_name", "") or "").strip()
+        key = (dname.lower(), label)
+        if not dname or key in seen:
+            return
+        seen.add(key)
+        rows.append(
+            {
+                "context": label,
+                "drug_name": dname,
+                "pk_dose_regimen": r.get("pk_dose_regimen", ""),
+                "pk_route": r.get("pk_route", ""),
+                "pk_total_cmax_uM": r.get("pk_total_cmax_uM", np.nan),
+                "pk_ppb_raw": r.get("pk_ppb_raw", ""),
+                "pk_unbound_cmax_uM": r.get("pk_unbound_cmax_uM", np.nan),
+                "pk_is_fu_upper_bound": r.get("pk_is_fu_upper_bound", False),
+                "sec_ic50_sarcoma_median_uM": r.get("sec_ic50_sarcoma_median_uM", np.nan),
+                "pk_unbound_cmax_to_ic50_ratio": r.get("pk_unbound_cmax_to_ic50_ratio", np.nan),
+                "pk_ic50_bound_type": r.get("pk_ic50_bound_type", ""),
+                "pk_feasibility_tier": tier,
+                "pk_source": r.get("pk_source", ""),
+                "pk_notes": r.get("pk_notes", ""),
+            }
+        )
+
+    for slug in sorted(approved_dfs.keys(), key=lambda x: (0 if x == "pan_sarcoma" else 1, x)):
+        df = approved_dfs[slug]
+        if df.empty or "pk_feasibility_tier" not in df.columns:
+            continue
+        for _, r in df.iterrows():
+            _add(f"Primary({slug})", r)
+
+    for slug in sorted(sec_summary_dfs.keys(), key=lambda x: (0 if x == "pan_sarcoma" else 1, x)):
+        df = sec_summary_dfs[slug]
+        if df.empty or "pk_feasibility_tier" not in df.columns or "sec_fdr_validated" not in df.columns:
+            continue
+        sub = df[df["sec_fdr_validated"].fillna(False).astype(bool)]
+        for _, r in sub.iterrows():
+            _add(f"SecFDR({slug})", r)
+
+    if not bm_gen_df.empty and "is_significant_hit" in bm_gen_df.columns and "pk_feasibility_tier" in bm_gen_df.columns:
+        for _, r in bm_gen_df[bm_gen_df["is_significant_hit"].fillna(False).astype(bool)].iterrows():
+            _add(f"BM({r.get('biomarker_name', '')})", r)
+
+    if not bm_expr_df.empty and "is_significant_hit" in bm_expr_df.columns and "pk_feasibility_tier" in bm_expr_df.columns:
+        for _, r in bm_expr_df[bm_expr_df["is_significant_hit"].fillna(False).astype(bool)].iterrows():
+            _add(f"BM({r.get('biomarker_gene', '')})", r)
+
+    rows.sort(
+        key=lambda x: (
+            _pk_sort_rank(x["pk_feasibility_tier"]),
+            -(
+                float(x["pk_unbound_cmax_to_ic50_ratio"])
+                if pd.notna(x["pk_unbound_cmax_to_ic50_ratio"])
+                and np.isfinite(float(x["pk_unbound_cmax_to_ic50_ratio"]))
+                else -1.0
+            ),
+            x["drug_name"].lower(),
+            x["context"],
+        )
+    )
+    return rows
+
+
+def plot_pk_feasibility(
+    approved_dfs: dict[str, pd.DataFrame],
+    sec_summary_dfs: dict[str, pd.DataFrame],
+    out_path: Path,
+    *,
+    reachable_ratio_min: float = 1.0,
+    borderline_ratio_min: float = 0.25,
+    max_dose_uM: float = 10.0,
+) -> None:
+    """Plot log-log scatter of Secondary IC50 vs human clinical unbound Cmax."""
+    title = "Clinical PK Feasibility: Unbound Cmax vs Secondary IC50"
+    pts: dict[str, dict[str, Any]] = {}
+
+    def _collect(df: pd.DataFrame, source_group: str) -> None:
+        if df.empty or "pk_unbound_cmax_uM" not in df.columns or "sec_ic50_sarcoma_median_uM" not in df.columns:
+            return
+        for _, r in df.iterrows():
+            cmax = pd.to_numeric(r.get("pk_unbound_cmax_uM"), errors="coerce")
+            ic50 = pd.to_numeric(r.get("sec_ic50_sarcoma_median_uM"), errors="coerce")
+            if not (np.isfinite(cmax) and cmax > 0 and np.isfinite(ic50) and ic50 > 0):
+                continue
+            name = str(r.get("drug_name", "") or "").strip()
+            key = name.lower()
+            prev = pts.get(key)
+            if prev is None or float(ic50) < prev["ic50"]:
+                pts[key] = {
+                    "name": name,
+                    "ic50": float(ic50),
+                    "cmax": float(cmax),
+                    "tier": str(r.get("pk_feasibility_tier", "") or ""),
+                    "group": source_group,
+                }
+
+    for df in approved_dfs.values():
+        _collect(df, "Primary")
+    for df in sec_summary_dfs.values():
+        if not df.empty and "sec_fdr_validated" in df.columns:
+            _collect(df[df["sec_fdr_validated"].fillna(False).astype(bool)], "SecFDR")
+
+    if not pts:
+        _safe_save_empty_plot(out_path, title, "No candidates with both finite unbound Cmax and Secondary IC50.")
+        return
+
+    items = list(pts.values())
+    xs = np.array([d["ic50"] for d in items], dtype=float)
+    ys = np.array([d["cmax"] for d in items], dtype=float)
+
+    lo_x = max(min(xs.min() * 0.4, 0.0005), 1e-4)
+    hi_x = max(xs.max() * 2.0, max_dose_uM * 1.8)
+    lo_y = max(min(ys.min() * 0.4, lo_x), 1e-5)
+    hi_y = max(ys.max() * 2.5, hi_x * 0.5)
+
+    fig, ax = plt.subplots(figsize=(8.8, 6.2))
+    grid = np.logspace(np.log10(lo_x), np.log10(hi_x), 200)
+    ax.plot(grid, grid * reachable_ratio_min, ls="--", lw=1.2, color="#2ca02c", label=f"Unbound Cmax / IC50 = {reachable_ratio_min:g}x (Reachable)")
+    ax.plot(grid, grid * borderline_ratio_min, ls=":", lw=1.2, color="#f5a623", label=f"Unbound Cmax / IC50 = {borderline_ratio_min:g}x (Borderline)")
+    ax.axvline(max_dose_uM, ls="-.", lw=0.9, color="#888888", label=f"Secondary max dose ({max_dose_uM:g} µM)")
+
+    color_map = {
+        "Reachable": "#2ca02c",
+        "Borderline": "#f5a623",
+        "Inactive": "#7f7f7f",
+        "Unlikely": "#d62728",
+    }
+    plotted_cats: set[str] = set()
+    for d in items:
+        cat = next((k for k in color_map if d["tier"].startswith(k)), "Unlikely")
+        lbl = cat if cat not in plotted_cats else None
+        plotted_cats.add(cat)
+        ax.scatter(d["ic50"], d["cmax"], c=color_map[cat], s=68, edgecolors="white", linewidths=0.5, zorder=4, label=lbl)
+        ax.annotate(d["name"], xy=(d["ic50"], d["cmax"]), xytext=(5, 4), textcoords="offset points", fontsize=7.5, color="#222222")
+
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_xlim(lo_x, hi_x)
+    ax.set_ylim(lo_y, hi_y)
+    ax.set_xlabel("PRISM Secondary Median IC50 (µM, sarcoma)")
+    ax.set_ylabel("Human Clinical Unbound Cmax (µM)")
+    ax.set_title(title)
+    ax.legend(loc="lower right", fontsize=8, frameon=True)
+    ax.grid(True, which="major", ls=":", alpha=0.35)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+
+
+def _build_pk_report_section(
+    pk_audit: dict[str, Any],
+    approved_dfs: dict[str, pd.DataFrame],
+    sec_summary_dfs: dict[str, pd.DataFrame],
+    bm_expr_df: pd.DataFrame,
+    bm_gen_df: pd.DataFrame,
+) -> list[str]:
+    if not pk_audit:
+        return []
+    pk_rows_data = _collect_pk_priority_rows(approved_dfs, sec_summary_dfs, bm_expr_df, bm_gen_df)
+    if not pk_rows_data:
+        return []
+
+    table_rows: list[list[str]] = []
+    for d in pk_rows_data:
+        dose = _md_escape(d["pk_dose_regimen"])
+        route = _md_escape(d["pk_route"])
+        dose_route = f"{dose} ({route})" if (dose and route) else (dose or route or "－")
+        is_upper = bool(d["pk_is_fu_upper_bound"]) if pd.notna(d["pk_is_fu_upper_bound"]) else False
+        src = _md_escape(d["pk_source"])
+        note = _md_escape(d["pk_notes"])
+        src_note = f"{src}; {note}" if (src and note) else (src or note or "－")
+        table_rows.append(
+            [
+                _md_escape(d["context"]),
+                _md_escape(d["drug_name"]),
+                dose_route,
+                _fmt_unbound_cmax(d["pk_total_cmax_uM"], is_upper_bound=False),
+                _md_escape(d["pk_ppb_raw"]) or "－",
+                _fmt_unbound_cmax(d["pk_unbound_cmax_uM"], is_upper_bound=is_upper),
+                _fmt_ic50(d["sec_ic50_sarcoma_median_uM"]),
+                _fmt_cmax_ratio(d["pk_unbound_cmax_to_ic50_ratio"], d["pk_ic50_bound_type"]),
+                _md_escape(d["pk_feasibility_tier"]),
+                src_note,
+            ]
+        )
+
+    r_min = pk_audit.get("reachable_ratio_min", 1.0)
+    b_min = pk_audit.get("borderline_ratio_min", 0.25)
+    return [
+        "",
+        "### 臨床到達濃度（unbound Cmax）& PK 実現性評価サマリー",
+        "",
+        _markdown_table(
+            ["枠/サブタイプ", "薬剤名", "投与量・経路", "総Cmax(µM)", "PPB", "遊離Cmax(µM)", "Sec IC50(µM)", "遊離Cmax/IC50", "PK実現性", "出典・注記"],
+            table_rows,
+        ),
+        "",
+        (
+            f"> **PK 実現性区分の注記**: `遊離Cmax / Sec IC50 >= {r_min:g}x` を **Reachable**、"
+            f"`{b_min:g}-{r_min:g}x` を **Borderline**、`< {b_min:g}x` を **Unlikely** としています。"
+            "PPB が `>95%` / `>99%` 等の下限表記の薬剤は `<=` 付きの上限推定値（`Upper Bound`）として保守的に扱い、"
+            "`Sec IC50 > 10 µM`（右打ち切り）の薬剤は比率にかかわらず `Inactive in Secondary (>10 uM)` としています。"
+            "また、本評価はピーク濃度（Cmax）ベースであり、半減期（t1/2）・AUC・腫瘍内集積・併用時の曝露時間は別途検討が必要です。"
+        ),
+        "",
+    ]
 
 
 def _build_target_table(df: pd.DataFrame) -> str:
@@ -879,10 +1176,14 @@ def run_generate_report(
     )
     bm_genetic_path = results_dir / "biomarker_genetic_drug_stratification.csv"
     bm_genetic_df = (
-        pd.read_csv(bm_genetic_path)
+        pd.read_csv(bm_genetic_path, low_memory=False)
         if (biomarker_audit.get("genetic_biomarkers") and bm_genetic_path.exists())
         else pd.DataFrame()
     )
+    pk_audit: dict[str, Any] = {}
+    pk_audit_path = proc_dir / "pk_audit.json"
+    if pk_audit_path.exists():
+        pk_audit = json.loads(pk_audit_path.read_text(encoding="utf-8"))
     cohorts = summary["cohorts"]
     crispr_subtypes = cohorts["crispr"]["subtypes"]
     prism_subtypes = cohorts["prism"]["subtypes"]
@@ -891,17 +1192,21 @@ def run_generate_report(
     for slug in crispr_subtypes:
         p = results_dir / f"target_genes_{slug}.csv"
         if p.exists():
-            target_dfs[slug] = pd.read_csv(p)
+            target_dfs[slug] = pd.read_csv(p, low_memory=False)
 
     drug_dfs: dict[str, pd.DataFrame] = {}
     approved_dfs: dict[str, pd.DataFrame] = {}
+    sec_summary_dfs: dict[str, pd.DataFrame] = {}
     for slug in prism_subtypes:
         p_all = results_dir / f"drug_candidates_all_{slug}.csv"
         p_app = results_dir / f"drug_candidates_approved_{slug}.csv"
+        p_sec = results_dir / f"drug_secondary_summary_{slug}.csv"
         if p_all.exists():
-            drug_dfs[slug] = pd.read_csv(p_all)
+            drug_dfs[slug] = pd.read_csv(p_all, low_memory=False)
         if p_app.exists():
-            approved_dfs[slug] = pd.read_csv(p_app)
+            approved_dfs[slug] = pd.read_csv(p_app, low_memory=False)
+        if p_sec.exists():
+            sec_summary_dfs[slug] = pd.read_csv(p_sec, low_memory=False)
 
     generated: dict[str, Path] = {}
 
@@ -960,6 +1265,18 @@ def run_generate_report(
         plot_biomarker_summary(bm_expr_corr_df, bm_genetic_df, bm_plot)
         generated["biomarker_summary"] = bm_plot
 
+    if pk_audit:
+        pk_plot = results_dir / "pk_feasibility_scatter.png"
+        plot_pk_feasibility(
+            approved_dfs,
+            sec_summary_dfs,
+            pk_plot,
+            reachable_ratio_min=config.pk.reachable_ratio_min,
+            borderline_ratio_min=config.pk.borderline_ratio_min,
+            max_dose_uM=config.statistics.secondary.max_dose_uM,
+        )
+        generated["pk_feasibility_scatter"] = pk_plot
+
     # 3. Markdown report (7 sections).
     now_iso = datetime.now(timezone.utc).isoformat()
     primary_slug = "pan_sarcoma" if "pan_sarcoma" in drug_dfs else (next(iter(drug_dfs.keys()), "pan_sarcoma"))
@@ -970,14 +1287,15 @@ def run_generate_report(
 
     has_sec_active = bool(secondary_audit.get("subtypes"))
     has_bm_active = bool(biomarker_audit)
-    if has_sec_active and has_bm_active:
-        report_title = "# 肉腫（Sarcoma）創薬標的・承認済み既存薬探索レポート（Phase 1 + Secondary + 発現/バイオマーカー統合）"
-    elif has_sec_active:
-        report_title = "# 肉腫（Sarcoma）創薬標的・承認済み既存薬探索レポート（Phase 1 + Secondary 用量反応検証）"
-    elif has_bm_active:
-        report_title = "# 肉腫（Sarcoma）創薬標的・承認済み既存薬探索レポート（Phase 1 + 発現/バイオマーカー統合）"
-    else:
-        report_title = "# 肉腫（Sarcoma）創薬標的・承認済み既存薬探索レポート（Phase 1）"
+    has_pk_active = bool(pk_audit)
+    tags: list[str] = ["Phase 1"]
+    if has_sec_active:
+        tags.append("Secondary 用量反応検証")
+    if has_bm_active:
+        tags.append("発現/バイオマーカー")
+    if has_pk_active:
+        tags.append("PK到達性")
+    report_title = f"# 肉腫（Sarcoma）創薬標的・承認済み既存薬探索レポート（{' + '.join(tags)}）"
     report_lines: list[str] = [
         report_title,
         "",
@@ -1132,6 +1450,8 @@ def run_generate_report(
     for omics_key, omics_info in biomarker_audit.get("input_files", {}).items():
         if isinstance(omics_info, dict) and omics_info.get("sha256"):
             input_hashes[omics_key] = str(omics_info["sha256"])
+    if pk_audit.get("sha256"):
+        input_hashes["pk_reference_csv"] = str(pk_audit["sha256"])
     pmda_ref_info: dict[str, Any] = {"present": False}
     if config.approval.reference_csv:
         ref_path = base_dir / config.approval.reference_csv
@@ -1257,6 +1577,9 @@ def run_generate_report(
     bm_section_lines = _build_biomarker_report_section(
         biomarker_audit, bm_expr_corr_df, bm_genetic_df, config
     )
+    pk_section_lines = _build_pk_report_section(
+        pk_audit, approved_dfs, sec_summary_dfs, bm_expr_corr_df, bm_genetic_df
+    )
     bm_files = biomarker_audit.get("input_files", {})
     bm_citation_line = (
         "- **DepMap 発現・変異・コピー数**: "
@@ -1264,9 +1587,20 @@ def run_generate_report(
         if bm_files
         else "- **DepMap 発現・変異・コピー数**: 未統合"
     )
+    pk_citation_line = (
+        f"- **臨床 PK 参照テーブル（unbound Cmax）**: `{pk_audit['reference_csv']}` "
+        f"(SHA-256: `{str(pk_audit.get('sha256', ''))[:16]}...`, Liston & Davis *Clin Cancer Res* 2017 `PMC5511563` + FDA 添付文書補完)"
+        if pk_audit.get("reference_csv")
+        else "- **臨床 PK 参照テーブル（unbound Cmax）**: 未統合"
+    )
+    pk_limitation_line = (
+        "- **PK 動態（AUC / t1/2 / 腫瘍内集積）の未評価**: `unbound Cmax / IC50` 照合はピーク濃度ベースであり、定常状態曝露時間・代謝物寄与・組織移行性は別途評価が必要です。"
+        if has_pk_active
+        else "- **臨床到達濃度（unbound Cmax）の未自動照合**: ウェット検証前に Secondary screen の IC50/AUC と臨床遊離血中濃度（unbound Cmax）の比較確認が必須。"
+    )
     limitations_next = (
-        "- **今後の拡張推奨事項**: 臨床到達濃度（unbound Cmax）の自動照合、増殖速度・培養形態の統計的調整、および単一細胞／患者由来オルガノイドでの検証。"
-        if has_bm_active
+        "- **今後の拡張推奨事項**: 増殖速度・培養形態・年齢層の統計的調整、融合遺伝子統合（FP-RMS vs FN-RMS 分離）、および患者由来オルガノイドでの検証。"
+        if (has_bm_active or has_pk_active)
         else "- **Phase 2 推奨事項**: DepMap 発現量データ（`OmicsExpressionProteinCodingGenesTPMLogp1.csv`）による非発現遺伝子除外、Cmax 自動照合、および増殖速度補正。"
     )
 
@@ -1274,13 +1608,14 @@ def run_generate_report(
         [
             *sec_section_lines,
             *bm_section_lines,
+            *pk_section_lines,
             "",
             "## 6. 解析の限界（Limitations）と Phase 2 推奨事項",
             "",
             "- **正常臓器毒性の未評価**: 対照群は非肉腫固形がん細胞株であり、心筋・骨髄・肝・腎・神経などの正常組織毒性は別途評価が必要です。",
             "- **2D 単剤培養による偽陰性**: 肝 CYP 代謝が必要なプロドラッグ（イホスファミド、シクロホスファミド、ダカルバジン等）は PRISM 2D 培養では検出されにくい。",
             "- **腫瘍微小環境・免疫応答・併用療法の非対象**: 免疫チェックポイント阻害薬、血管新生阻害薬の微小環境依存作用、併用療法はスコープ外。",
-            "- **臨床到達濃度（unbound Cmax）の未自動照合**: ウェット検証前に Secondary screen の IC50/AUC と臨床遊離血中濃度（unbound Cmax）の比較確認が必須。",
+            pk_limitation_line,
             limitations_next,
             "",
             "## 7. データソース・ライセンス・引用情報",
@@ -1289,6 +1624,7 @@ def run_generate_report(
             f"- **PRISM Repurposing**: {config.data.prism_release}（Corsello et al., *Nature Cancer* 2020）",
             sec_citation_line,
             bm_citation_line,
+            pk_citation_line,
             f"- **ChEMBL API**: 有効=`{config.approval.enable_chembl_api}`（照合実行日: `{now_iso}`）",
             f"- **KEGG DRUG API（実行時照合）**: 有効=`{config.approval.enable_kegg_api}`（学術利用・非商用限定ライセンス）",
             *pmda_section_lines,
@@ -1308,6 +1644,7 @@ def run_generate_report(
         "pmda_reference": pmda_ref_info,
         "secondary_audit": secondary_audit,
         "biomarker_audit": biomarker_audit,
+        "pk_audit": pk_audit,
         "exclusion_summary": {
             "excluded_non_cancer_or_type": cohorts.get("excluded_non_cancer_or_type", 0),
             "common_essentials_count": summary.get("common_essentials_count", 0),
