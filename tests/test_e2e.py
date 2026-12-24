@@ -360,3 +360,36 @@ def test_e2e_with_pk_step_updates_csv_plot_and_report(mock_workspace) -> None:
     meta = json.loads((root / "results" / "run_metadata.json").read_text(encoding="utf-8"))
     assert "pk_reference_csv" in meta["input_hashes"]
     assert meta["pk_audit"]["reference_csv"] == "data/reference/clinical_pk_cmax.csv"
+
+
+def test_e2e_with_confounders_step_updates_csv_and_report(mock_workspace) -> None:
+    root, cfg, info = mock_workspace
+    model_path = root / "data" / "raw" / "Model.csv"
+    m_df = pd.read_csv(model_path)
+    sarc_set = set(info["ewing_ids"] + info["osteo_ids"] + info["lipo_ids"])
+    m_df["GrowthPattern"] = ["Adherent" if i % 5 != 0 else "Suspension" for i in range(len(m_df))]
+    m_df["AgeCategory"] = ["Pediatric" if (m in sarc_set and i % 3 != 0) else "Adult" for i, m in enumerate(m_df["ModelID"])]
+    m_df["Sex"] = ["Male" if i % 2 == 0 else "Female" for i in range(len(m_df))]
+    m_df.to_csv(model_path, index=False)
+
+    run_pipeline(cfg, root, steps=("preprocess", "targets", "drugs", "confounders", "report"))
+
+    t_pan = pd.read_csv(root / "results" / "target_genes_pan_sarcoma.csv", low_memory=False)
+    assert "confounder_status" in t_pan.columns
+    assert "tech_adj_p" in t_pan.columns
+    assert "full_adj_p" in t_pan.columns
+    cdk4 = t_pan[t_pan["gene_symbol"] == "CDK4"].iloc[0]
+    assert cdk4["confounder_status"] == "Robust (Full-Adj)"
+
+    app_df = pd.read_csv(root / "results" / "drug_candidates_approved_pan_sarcoma.csv", low_memory=False)
+    assert "confounder_status" in app_df.columns
+    palbo = app_df[app_df["drug_name"] == "palbociclib"].iloc[0]
+    assert palbo["confounder_status"] == "Robust (Full-Adj)"
+
+    report_text = (root / "results" / "report.md").read_text(encoding="utf-8")
+    assert "交絡因子調整・感度分析サマリー（HC3 ロバスト OLS）" in report_text
+    assert "共変量バランス" in report_text
+    assert "Primary 承認薬・CRISPR 優先標的の交絡耐性" in report_text
+
+    meta = json.loads((root / "results" / "run_metadata.json").read_text(encoding="utf-8"))
+    assert meta["confounder_audit"]["enabled"] is True

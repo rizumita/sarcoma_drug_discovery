@@ -225,6 +225,42 @@ class BiomarkerStatsConfig(BaseModel):
     )
 
 
+def _default_proliferation_genes() -> list[str]:
+    return [
+        "MKI67",
+        "TOP2A",
+        "PCNA",
+        "CDK1",
+        "CCNB1",
+        "CCNB2",
+        "BUB1",
+        "AURKA",
+        "AURKB",
+        "PLK1",
+        "BIRC5",
+        "MCM2",
+        "MCM4",
+        "MCM6",
+        "TYMS",
+        "RRM2",
+        "UBE2C",
+        "CDC20",
+        "NUSAP1",
+        "CENPF",
+    ]
+
+
+class ConfounderStatsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    min_samples_sarcoma: int = Field(default=5, ge=2)
+    min_samples_control: int = Field(default=20, ge=2)
+    min_adherent_sarcoma: int = Field(default=3, ge=2)
+    robust_p_threshold: float = Field(default=0.05, gt=0.0, lt=1.0)
+    proliferation_genes: list[str] = Field(default_factory=_default_proliferation_genes)
+
+
 class StatisticsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -238,6 +274,7 @@ class StatisticsConfig(BaseModel):
     prism: PrismStatsConfig = Field(default_factory=PrismStatsConfig)
     secondary: SecondaryStatsConfig = Field(default_factory=SecondaryStatsConfig)
     biomarkers: BiomarkerStatsConfig = Field(default_factory=BiomarkerStatsConfig)
+    confounders: ConfounderStatsConfig = Field(default_factory=ConfounderStatsConfig)
 
 
 class ApprovalConfig(BaseModel):

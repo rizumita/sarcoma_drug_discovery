@@ -195,6 +195,33 @@ statistics:
         mode: "cn_amp"
         positive_label: "MYC amplified"
         negative_label: "MYC non-amp"
+  confounders:
+    enabled: true
+    min_samples_sarcoma: 5
+    min_samples_control: 20
+    min_adherent_sarcoma: 3
+    robust_p_threshold: 0.05
+    proliferation_genes:
+      - "MKI67"
+      - "TOP2A"
+      - "PCNA"
+      - "CDK1"
+      - "CCNB1"
+      - "CCNB2"
+      - "BUB1"
+      - "AURKA"
+      - "AURKB"
+      - "PLK1"
+      - "BIRC5"
+      - "MCM2"
+      - "MCM4"
+      - "MCM6"
+      - "TYMS"
+      - "RRM2"
+      - "UBE2C"
+      - "CDC20"
+      - "NUSAP1"
+      - "CENPF"
 
 approval:
   reference_csv: "data/reference/pmda_approved.csv"

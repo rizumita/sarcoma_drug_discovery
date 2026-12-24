@@ -367,4 +367,10 @@ PRISM 薬剤感受性データに対し Step 3 と同一の統計手法・符号
 - CLI ステップ: `--steps pk`
 - 監査ログ・可視化: `data/processed/pk_audit.json`, `results/pk_feasibility_scatter.png`
 
+### Step 4f: 交絡因子調整・感度分析 (`src/sarcoma_drug_discovery/analyze_confounders.py`)
+- 不均一分散に頑健なベクトル化 HC3 OLS により、**技術補正モデル（`GrowthPattern` + 20遺伝子増殖スコア）**・**全補正モデル（`+ AgeCategory + Sex`）**・接着株限定 Welch t 検定を実行する。
+- 全 CRISPR 標的および全 PRISM 薬剤 CSV に `tech_adj_p`, `full_adj_p`, `adherent_mean_diff`, `confounder_status`（`Robust (Full-Adj)` / `Tech-Robust / Age-Shared` / `Confounded (Growth/Prolif)`）を冪等付与する。
+- CLI ステップ: `--steps confounders`
+- 監査ログ: `data/processed/confounder_audit.json`
+
 

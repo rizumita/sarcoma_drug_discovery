@@ -59,7 +59,7 @@ uv run sarcoma-pipeline --config config.yaml --steps preprocess targets drugs re
 uv run sarcoma-pipeline --config config.yaml --steps fetch --force-fetch
 ```
 
-利用可能な `--steps`: `fetch`, `preprocess`, `targets`, `drugs`, `secondary`, `biomarkers`, `pk`, `report`
+利用可能な `--steps`: `fetch`, `preprocess`, `targets`, `drugs`, `secondary`, `biomarkers`, `pk`, `confounders`, `report`
 
 （任意）臨床到達濃度（`unbound Cmax`）参照テーブルは Liston & Davis (*Clin Cancer Res* 2017, `PMC5511563`) + FDA 添付文書補完から生成できます：
 

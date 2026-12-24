@@ -394,6 +394,7 @@ def _fmt_pk_tier_display(tier: object, notes: object = "") -> str:
 def _build_drug_table(df: pd.DataFrame) -> str:
     has_sec = "sec_ic50_sarcoma_median_uM" in df.columns
     has_pk = "pk_unbound_cmax_uM" in df.columns
+    has_conf = "confounder_status" in df.columns
     headers = [
         "薬剤名",
         "Tier",
@@ -415,6 +416,8 @@ def _build_drug_table(df: pd.DataFrame) -> str:
         headers.extend(["Sec AUC差", "Sec IC50(µM)", "IC50選択性", "Sec R²", "用量反応検証"])
     if has_pk:
         headers.extend(["遊離Cmax(µM)", "Cmax/IC50", "PK実現性"])
+    if has_conf:
+        headers.extend(["技術補正p", "全補正p", "交絡耐性"])
     rows: list[list[str]] = []
     for _, r in df.iterrows():
         ind = r.get("approved_indications") or r.get("indication") or ""
@@ -459,6 +462,14 @@ def _build_drug_table(df: pd.DataFrame) -> str:
                     _fmt_unbound_cmax(r.get("pk_unbound_cmax_uM"), is_upper_bound=is_upper),
                     _fmt_cmax_ratio(r.get("pk_unbound_cmax_to_ic50_ratio"), r.get("pk_ic50_bound_type")),
                     _fmt_pk_tier_display(r.get("pk_feasibility_tier", ""), r.get("pk_notes", "")),
+                ]
+            )
+        if has_conf:
+            row_cells.extend(
+                [
+                    _fmt_float(r.get("tech_adj_p")),
+                    _fmt_float(r.get("full_adj_p")),
+                    _md_escape(r.get("confounder_status", "")),
                 ]
             )
         rows.append(row_cells)
@@ -737,6 +748,7 @@ def _build_pk_report_section(
 
 def _build_target_table(df: pd.DataFrame) -> str:
     has_expr = "expr_sarcoma_median_log2tpm" in df.columns
+    has_conf = "confounder_status" in df.columns
     headers = [
         "遺伝子",
         "肉腫平均",
@@ -752,6 +764,8 @@ def _build_target_table(df: pd.DataFrame) -> str:
     ]
     if has_expr:
         headers.extend(["肉腫log2TPM", "発現差", "発現検証"])
+    if has_conf:
+        headers.extend(["技術補正p", "全補正p", "交絡耐性"])
     rows: list[list[str]] = []
     for _, r in df.iterrows():
         cells = [
@@ -782,8 +796,148 @@ def _build_target_table(df: pd.DataFrame) -> str:
                     st_str,
                 ]
             )
+        if has_conf:
+            cells.extend(
+                [
+                    _fmt_float(r.get("tech_adj_p")),
+                    _fmt_float(r.get("full_adj_p")),
+                    _md_escape(r.get("confounder_status", "")),
+                ]
+            )
         rows.append(cells)
     return _markdown_table(headers, rows)
+
+
+def _fmt_cov_mean_sd(entry: dict[str, Any]) -> str:
+    m = entry.get("prolif_mean")
+    sd = entry.get("prolif_sd")
+    if m is None:
+        return "未測定"
+    if sd is None:
+        return f"{m:+.2f}"
+    return f"{m:+.2f} ± {sd:.2f}"
+
+
+def _build_confounder_report_section(
+    confounder_audit: dict[str, Any],
+    target_dfs: dict[str, pd.DataFrame],
+    approved_dfs: dict[str, pd.DataFrame],
+) -> list[str]:
+    if not confounder_audit:
+        return []
+
+    lines: list[str] = [
+        "",
+        "### 交絡因子調整・感度分析サマリー（HC3 ロバスト OLS）",
+        "",
+    ]
+
+    # Table 1: Covariate balance summary
+    bal = confounder_audit.get("covariate_balance", {})
+    bal_rows: list[list[str]] = []
+    for mod in ("crispr", "prism"):
+        mod_bal = bal.get(mod, {})
+        for grp in ("control", "pan_sarcoma", "ewing_sarcoma"):
+            info = mod_bal.get(grp)
+            if not info:
+                continue
+            pct_ped = f"{info['pct_pediatric']:.1f}%" if info.get("pct_pediatric") is not None else "－"
+            pct_non = f"{info['pct_non_adherent']:.1f}%" if info.get("pct_non_adherent") is not None else "－"
+            bal_rows.append(
+                [
+                    mod.upper(),
+                    grp,
+                    str(info.get("n", 0)),
+                    _fmt_cov_mean_sd(info),
+                    pct_ped,
+                    pct_non,
+                ]
+            )
+    if bal_rows:
+        lines.extend(
+            [
+                "#### 共変量バランス（増殖スコア・小児割合・非接着割合）",
+                "",
+                _markdown_table(
+                    ["モダリティ", "群", "n", "増殖スコア平均±SD", "小児割合", "非接着割合"],
+                    bal_rows,
+                ),
+                "",
+            ]
+        )
+
+    # Table 2: Robustness of all Primary approved drugs & all CRISPR priority targets
+    rob_rows: list[list[str]] = []
+    for slug in sorted(approved_dfs.keys(), key=lambda x: (0 if x == "pan_sarcoma" else 1, x)):
+        df = approved_dfs[slug]
+        if df.empty or "confounder_status" not in df.columns:
+            continue
+        for _, r in df.iterrows():
+            rob_rows.append(
+                [
+                    "承認薬",
+                    slug,
+                    _md_escape(r.get("drug_name", "")),
+                    _fmt_float(r.get("mean_diff")),
+                    _fmt_float(r.get("tech_adj_beta")),
+                    _fmt_float(r.get("tech_adj_p")),
+                    _fmt_float(r.get("full_adj_beta")),
+                    _fmt_float(r.get("full_adj_p")),
+                    _fmt_float(r.get("adherent_mean_diff")),
+                    _md_escape(r.get("confounder_status", "")),
+                ]
+            )
+
+    for slug in sorted(target_dfs.keys(), key=lambda x: (0 if x == "pan_sarcoma" else 1, x)):
+        df = target_dfs[slug]
+        if df.empty or "confounder_status" not in df.columns or "is_priority_target" not in df.columns:
+            continue
+        pri = df[df["is_priority_target"].fillna(False).astype(bool)]
+        for _, r in pri.iterrows():
+            rob_rows.append(
+                [
+                    "優先標的",
+                    slug,
+                    _md_escape(r.get("gene_symbol", "")),
+                    _fmt_float(r.get("mean_diff")),
+                    _fmt_float(r.get("tech_adj_beta")),
+                    _fmt_float(r.get("tech_adj_p")),
+                    _fmt_float(r.get("full_adj_beta")),
+                    _fmt_float(r.get("full_adj_p")),
+                    _fmt_float(r.get("adherent_mean_diff")),
+                    _md_escape(r.get("confounder_status", "")),
+                ]
+            )
+
+    if rob_rows:
+        lines.extend(
+            [
+                "#### Primary 承認薬・CRISPR 優先標的の交絡耐性",
+                "",
+                _markdown_table(
+                    ["種別", "サブタイプ", "薬剤/遺伝子", "未補正diff", "技術補正β", "技術補正p", "全補正β", "全補正p", "接着株diff", "交絡耐性"],
+                    rob_rows,
+                ),
+                "",
+            ]
+        )
+
+    rp = confounder_audit.get("robust_p_threshold", 0.05)
+    n_pg = confounder_audit.get("n_proliferation_genes_used", 0)
+    lines.extend(
+        [
+            (
+                f"> **交絡調整モデルの注記**: 不均一分散に頑健な HC3 標準誤差を用いた OLS により、"
+                f"**技術補正モデル（`tech_adj`）** は `GrowthPattern` + 増殖スコア（{n_pg} 細胞周期遺伝子の z-score 平均）、"
+                "**全補正モデル（`full_adj`）** はさらに `AgeCategory` + `Sex` を調整しています。"
+                f"両モデルとも負方向かつ `p < {rp}` なら **`Robust (Full-Adj)`**、"
+                "技術補正のみ通過し年齢層等と共分散を共有する場合は **`Tech-Robust / Age-Shared`**、"
+                "技術補正で消失した場合は **`Confounded (Growth/Prolif)`** と分類しています。"
+            ),
+            "",
+        ]
+    )
+    return lines
 
 
 def plot_biomarker_summary(
@@ -1223,6 +1377,10 @@ def run_generate_report(
     pk_audit_path = proc_dir / "pk_audit.json"
     if config.pk.reference_csv and pk_audit_path.exists():
         pk_audit = json.loads(pk_audit_path.read_text(encoding="utf-8"))
+    confounder_audit: dict[str, Any] = {}
+    ca_path = proc_dir / "confounder_audit.json"
+    if config.statistics.confounders.enabled and ca_path.exists():
+        confounder_audit = json.loads(ca_path.read_text(encoding="utf-8"))
     cohorts = summary["cohorts"]
     crispr_subtypes = cohorts["crispr"]["subtypes"]
     prism_subtypes = cohorts["prism"]["subtypes"]
@@ -1327,6 +1485,7 @@ def run_generate_report(
     has_sec_active = bool(secondary_audit.get("subtypes"))
     has_bm_active = bool(biomarker_audit)
     has_pk_active = bool(pk_audit)
+    has_conf_active = bool(confounder_audit)
     tags: list[str] = ["Phase 1"]
     if has_sec_active:
         tags.append("Secondary 用量反応検証")
@@ -1334,6 +1493,8 @@ def run_generate_report(
         tags.append("発現/バイオマーカー")
     if has_pk_active:
         tags.append("PK到達性")
+    if has_conf_active:
+        tags.append("交絡補正")
     report_title = f"# 肉腫（Sarcoma）創薬標的・承認済み既存薬探索レポート（{' + '.join(tags)}）"
     report_lines: list[str] = [
         report_title,
@@ -1439,7 +1600,9 @@ def run_generate_report(
             f"- CRISPR 優先標的閾値: `sarcoma_mean < {config.statistics.crispr.sarcoma_mean_max}`, `control_mean >= {config.statistics.crispr.control_mean_min}`, `mean_diff <= {config.statistics.crispr.mean_diff_max}`, `median_diff < 0`, `n_dependent >= {config.statistics.crispr.min_dependent_lines}`",
             f"- PRISM 閾値: `mean_diff <= {config.statistics.prism.mean_diff_max}`, `control_median >= {config.statistics.prism.control_median_min}`（未満は汎毒性 `is_pan_toxic = True`）",
             "",
-            "> **交絡因子の注記**: 細胞増殖速度（倍加時間）、培養形態（`GrowthPattern`: 接着/懸濁）、患者年齢層（小児・AYA系 vs 成人）は Phase 1 では統計的に調整されていません。",
+            "> **交絡因子の注記**: 培養形態（`GrowthPattern`）、発現ベース増殖スコア、患者年齢層（`AgeCategory`）、性別（`Sex`）による HC3 ロバスト OLS 感度分析結果を下表「交絡因子調整・感度分析サマリー」に掲載しています。"
+            if has_conf_active
+            else "> **交絡因子の注記**: 細胞増殖速度（倍加時間）、培養形態（`GrowthPattern`: 接着/懸濁）、患者年齢層（小児・AYA系 vs 成人）は Phase 1 では統計的に調整されていません。",
         ]
     )
 
@@ -1619,6 +1782,9 @@ def run_generate_report(
     pk_section_lines = _build_pk_report_section(
         pk_audit, approved_dfs, sec_summary_dfs, bm_expr_corr_df, bm_genetic_df
     )
+    conf_section_lines = _build_confounder_report_section(
+        confounder_audit, target_dfs, approved_dfs
+    )
     bm_files = biomarker_audit.get("input_files", {})
     bm_citation_line = (
         "- **DepMap 発現・変異・コピー数**: "
@@ -1638,9 +1804,13 @@ def run_generate_report(
         else "- **臨床到達濃度（unbound Cmax）の未自動照合**: ウェット検証前に Secondary screen の IC50/AUC と臨床遊離血中濃度（unbound Cmax）の比較確認が必須。"
     )
     limitations_next = (
-        "- **今後の拡張推奨事項**: 増殖速度・培養形態・年齢層の統計的調整、融合遺伝子統合（FP-RMS vs FN-RMS 分離）、および患者由来オルガノイドでの検証。"
-        if (has_bm_active or has_pk_active)
-        else "- **Phase 2 推奨事項**: DepMap 発現量データ（`OmicsExpressionProteinCodingGenesTPMLogp1.csv`）による非発現遺伝子除外、Cmax 自動照合、および増殖速度補正。"
+        "- **今後の拡張推奨事項**: 融合遺伝子統合（FP-RMS vs FN-RMS 分離）、セレノシステイン経路の深掘り、および患者由来オルガノイドでの検証。"
+        if has_conf_active
+        else (
+            "- **今後の拡張推奨事項**: 増殖速度・培養形態・年齢層の統計的調整、融合遺伝子統合（FP-RMS vs FN-RMS 分離）、および患者由来オルガノイドでの検証。"
+            if (has_bm_active or has_pk_active)
+            else "- **Phase 2 推奨事項**: DepMap 発現量データ（`OmicsExpressionProteinCodingGenesTPMLogp1.csv`）による非発現遺伝子除外、Cmax 自動照合、および増殖速度補正。"
+        )
     )
 
     report_lines.extend(
@@ -1648,6 +1818,7 @@ def run_generate_report(
             *sec_section_lines,
             *bm_section_lines,
             *pk_section_lines,
+            *conf_section_lines,
             "",
             "## 6. 解析の限界（Limitations）と Phase 2 推奨事項",
             "",
@@ -1684,6 +1855,7 @@ def run_generate_report(
         "secondary_audit": secondary_audit,
         "biomarker_audit": biomarker_audit,
         "pk_audit": pk_audit,
+        "confounder_audit": confounder_audit,
         "exclusion_summary": {
             "excluded_non_cancer_or_type": cohorts.get("excluded_non_cancer_or_type", 0),
             "common_essentials_count": summary.get("common_essentials_count", 0),
