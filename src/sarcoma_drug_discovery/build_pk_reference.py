@@ -25,6 +25,10 @@ PMC_ID = "PMC5511563"
 PMC_XML_URL = f"https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&id={PMC_ID}&retmode=xml"
 
 _NUM_PATTERN = re.compile(r"\d+(?:\.\d+)?")
+_PMC_NAME_FIXES: dict[str, str] = {
+    "thiolguanine": "Thioguanine",
+}
+_OCR_IO_MIN_PATTERN = re.compile(r"\biO\b")
 
 _REF_COLUMNS = [
     "drug_name",
@@ -98,7 +102,7 @@ CURATED_PK_SUPPLEMENT: list[dict[str, Any]] = [
         "ppb_raw": ">96%",
         "t_half_hr": "2.1",
         "source": "FDA Lonsurf NDA 207981 Clinical Pharmacology Review",
-        "notes": "Requires Lonsurf oral co-formulation with tipiracil (~2x further ss accumulation); trifluridine alone Cmax=138 ng/mL (ophthalmic only)",
+        "notes": "[Lonsurf配合前提・単剤不可] Requires Lonsurf oral co-formulation with tipiracil (~2x further ss accumulation); trifluridine alone Cmax=138 ng/mL (ophthalmic only)",
     },
     {
         "drug_name": "eltrombopag",
@@ -231,6 +235,20 @@ CURATED_PK_SUPPLEMENT: list[dict[str, Any]] = [
         "source": "Clinical PK literature (parent 6-TG)",
         "notes": "Active intracellular 6-TGN nucleotides drive efficacy; parent plasma t1/2 ~1.5 h",
     },
+    {
+        "drug_name": "venetoclax",
+        "synonyms": "abt-199|gdc-0199",
+        "brand_name": "Venclexta",
+        "dose_regimen": "400 mg QD (ss, low-fat meal)",
+        "route": "PO",
+        "cmax_ng_mL": 2100.0,
+        "mw_g_mol": 868.44,
+        "ppb_raw": ">99%",
+        "t_half_hr": "26",
+        "source": "FDA Venclexta prescribing information",
+        "notes": "Overrides PMC5511563 decimal typo (21000 ng/mL -> 2100 ng/mL); fu < 0.01",
+        "override_pmc": True,
+    },
 ]
 
 
@@ -303,6 +321,9 @@ def parse_liston_davis_xml(xml_bytes: bytes) -> list[dict[str, Any]]:
             generic = cells[0].lstrip("* ").strip()
             if not generic:
                 continue
+            fixed_name = _PMC_NAME_FIXES.get(generic.lower())
+            if fixed_name:
+                generic = fixed_name
             total_uM = _clean_float(cells[6])
             if not np.isfinite(total_uM) or total_uM <= 0.0:
                 continue
@@ -313,7 +334,7 @@ def parse_liston_davis_xml(xml_bytes: bytes) -> list[dict[str, Any]]:
 
             dose_val = cells[2].strip()
             dose_unit = cells[3].strip()
-            infusion = cells[5].strip()
+            infusion = _OCR_IO_MIN_PATTERN.sub("10", cells[5].strip())
             dose_parts = [p for p in (dose_val, dose_unit) if p and p != "-"]
             dose_regimen = " ".join(dose_parts)
             if infusion and infusion != "-":
@@ -420,15 +441,50 @@ def build_pk_reference_table(
             by_key[key] = row
 
     n_supplement_added = 0
+    n_supplement_overridden = 0
     for spec in CURATED_PK_SUPPLEMENT:
         s_row = _materialize_supplement_row(spec)
         key = canonicalize_match_name(s_row["drug_name"])
-        if key and key not in by_key:
+        if not key:
+            continue
+        if key not in by_key:
             by_key[key] = s_row
             n_supplement_added += 1
+        elif bool(spec.get("override_pmc", False)):
+            by_key[key] = s_row
+            n_supplement_overridden += 1
+        else:
+            # Keep PMC5511563 primary numeric PK values; merge missing synonyms and append notes.
+            existing = by_key[key]
+            ex_syns = {s.strip() for s in str(existing.get("synonyms", "") or "").split("|") if s.strip()}
+            new_syns = {s.strip() for s in str(s_row.get("synonyms", "") or "").split("|") if s.strip()}
+            if new_syns - ex_syns:
+                existing["synonyms"] = "|".join(sorted(ex_syns | new_syns))
+            ex_note = str(existing.get("notes", "") or "").strip()
+            new_note = str(s_row.get("notes", "") or "").strip()
+            if new_note and new_note not in ex_note:
+                existing["notes"] = f"{ex_note}; {new_note}".strip("; ")
 
     ordered_rows = [by_key[k] for k in sorted(by_key.keys())]
     df = pd.DataFrame(ordered_rows, columns=_REF_COLUMNS)
+
+    # Sanity-check implied molecular weight (ng/mL / uM) to catch source unit/decimal typos.
+    implied_mw_warnings: list[dict[str, Any]] = []
+    for _, r in df.iterrows():
+        t_uM = r["total_cmax_uM"]
+        t_ng = r["total_cmax_ng_mL"]
+        if pd.notna(t_uM) and pd.notna(t_ng) and float(t_uM) > 0:
+            imw = float(t_ng) / float(t_uM)
+            if imw < 50.0 or imw > 2000.0:
+                warn_entry = {
+                    "drug_name": str(r["drug_name"]),
+                    "total_cmax_uM": float(t_uM),
+                    "total_cmax_ng_mL": float(t_ng),
+                    "implied_mw": round(imw, 2),
+                    "source": str(r["source"]),
+                }
+                implied_mw_warnings.append(warn_entry)
+                logger.warning("Implied MW outlier in PK reference: %s", warn_entry)
 
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -443,8 +499,10 @@ def build_pk_reference_table(
         "sha256": sha,
         "n_pmc_rows": len(pmc_rows),
         "n_supplement_rows": n_supplement_added,
+        "n_supplement_overridden": n_supplement_overridden,
         "output_rows": len(df),
         "n_with_unbound_cmax": int(df["unbound_cmax_uM"].notna().sum()),
+        "implied_mw_warnings": implied_mw_warnings,
     }
     meta_path = out_path.parent / "pk_reference_metadata.json"
     meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

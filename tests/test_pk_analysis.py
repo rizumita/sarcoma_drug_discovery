@@ -14,9 +14,11 @@ from sarcoma_drug_discovery.analyze_pk import (
     run_analyze_pk,
 )
 from sarcoma_drug_discovery.build_pk_reference import (
+    build_pk_reference_table,
     parse_liston_davis_xml,
     parse_protein_binding,
 )
+from sarcoma_drug_discovery.generate_report import _fmt_cmax_ratio, _fmt_pk_tier_display
 from tests.conftest import build_test_config
 
 
@@ -235,3 +237,68 @@ def test_run_analyze_pk_skips_safely_when_unconfigured(tmp_path: Path) -> None:
     out = run_analyze_pk(cfg, tmp_path)
     assert out == {}
     assert not (tmp_path / "data" / "processed" / "pk_audit.json").exists()
+
+
+def test_pmc_typo_fixes_and_venetoclax_override(tmp_path: Path) -> None:
+    xml = b"""
+    <article>
+      <body>
+        <table-wrap id="T1">
+          <table>
+            <tr><th>Generic</th><th>Brand</th><th>Dose</th><th>Unit</th><th>Route</th><th>inf</th><th>Cmax(uM)</th><th>Cmax(ng)</th><th>AUC</th><th>Tmax</th><th>T1/2</th><th>PPB</th></tr>
+            <tr><td>Thiolguanine</td><td>Tabloid</td><td>2</td><td>mg/kg</td><td>PO</td><td>-</td><td>0.313</td><td>52</td><td>-</td><td>-</td><td>-</td><td>-</td></tr>
+            <tr><td>Gemcitabine</td><td>Gemzar</td><td>1250</td><td>mg/m2</td><td>IV</td><td>iO min</td><td>89.3</td><td>23500</td><td>-</td><td>-</td><td>-</td><td>negligible</td></tr>
+            <tr><td>Venetoclax</td><td>Venclexta</td><td>400</td><td>mg</td><td>PO</td><td>-</td><td>4.48</td><td>21000</td><td>-</td><td>-</td><td>-</td><td>&gt;99%</td></tr>
+          </table>
+        </table-wrap>
+      </body>
+    </article>
+    """
+    out_csv = tmp_path / "clinical_pk_cmax.csv"
+    meta = build_pk_reference_table(out_csv, xml_bytes=xml)
+    df = pd.read_csv(out_csv)
+
+    # No duplicate thiolguanine/thioguanine row; PMC primary numeric PK preserved with merged notes.
+    tg_rows = df[df["drug_name"].str.lower().str.contains("thioguan|thiolguan")]
+    assert len(tg_rows) == 1
+    assert tg_rows.iloc[0]["total_cmax_uM"] == pytest.approx(0.313)
+    assert "6-tg" in str(tg_rows.iloc[0]["synonyms"]).lower()
+
+    # Gemcitabine OCR typo fixed.
+    gem = df[df["drug_name"].str.lower() == "gemcitabine"].iloc[0]
+    assert gem["dose_regimen"] == "1250 mg/m2 (10 min)"
+
+    # Venetoclax overridden with FDA label (2100 ng/mL / 868.44 = 2.418 uM).
+    ven = df[df["drug_name"].str.lower() == "venetoclax"].iloc[0]
+    assert ven["total_cmax_uM"] == pytest.approx(2100.0 / 868.44, abs=1e-3)
+    assert "FDA Venclexta" in ven["source"]
+    assert meta["implied_mw_warnings"] == []
+
+
+def test_right_censored_inactive_takes_priority_over_missing_unbound() -> None:
+    cfg = build_test_config()
+    pk_index = {
+        "thioguanine": {
+            "drug_name": "Thioguanine",
+            "dose_regimen": "2 mg/kg",
+            "route": "PO",
+            "total_cmax_uM": 0.313,
+            "ppb_raw": "-",
+            "fu_est": np.nan,
+            "is_fu_upper_bound": False,
+            "unbound_cmax_uM": np.nan,
+            "source": "PMC5511563",
+            "notes": "",
+        }
+    }
+    drugs = pd.DataFrame([{"drug_name": "THIOGUANINE", "sec_ic50_sarcoma_median_uM": 10.0}])
+    out = enrich_drugs_with_pk(drugs, pk_index, cfg)
+    assert out.iloc[0]["pk_feasibility_tier"] == "Inactive in Secondary (>10 uM)"
+    assert out.iloc[0]["pk_ic50_bound_type"] == "right_censored_upper_bound"
+
+
+def test_fmt_cmax_ratio_scientific_and_lonsurf_display() -> None:
+    assert _fmt_cmax_ratio(0.000098, "fu_upper_bound") == "<=9.8e-05x"
+    assert _fmt_pk_tier_display("Reachable (Upper Bound)", "[Lonsurf配合前提・単剤不可] test") == (
+        "Reachable (Upper Bound; 要Lonsurf配合)"
+    )

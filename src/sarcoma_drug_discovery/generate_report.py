@@ -372,11 +372,23 @@ def _fmt_cmax_ratio(val: object, bound_type: object = "") -> str:
         prefix = ">="
     else:
         prefix = ""
+    if v > 0.0 and v < 0.001:
+        return f"{prefix}{v:.1e}x"
     if v < 0.01 and v > 0.0:
         return f"{prefix}{v:.3f}x"
     if v < 1.0:
         return f"{prefix}{v:.2f}x"
     return f"{prefix}{v:.1f}x"
+
+
+def _fmt_pk_tier_display(tier: object, notes: object = "") -> str:
+    t_str = _md_escape(tier)
+    n_low = str(notes or "").lower()
+    if t_str.startswith("Reachable") and ("lonsurf" in n_low or "配合前提" in n_low):
+        if t_str.endswith(")"):
+            return t_str[:-1] + "; 要Lonsurf配合)"
+        return f"{t_str} (要Lonsurf配合)"
+    return t_str
 
 
 def _build_drug_table(df: pd.DataFrame) -> str:
@@ -446,7 +458,7 @@ def _build_drug_table(df: pd.DataFrame) -> str:
                 [
                     _fmt_unbound_cmax(r.get("pk_unbound_cmax_uM"), is_upper_bound=is_upper),
                     _fmt_cmax_ratio(r.get("pk_unbound_cmax_to_ic50_ratio"), r.get("pk_ic50_bound_type")),
-                    _md_escape(r.get("pk_feasibility_tier", "")),
+                    _fmt_pk_tier_display(r.get("pk_feasibility_tier", ""), r.get("pk_notes", "")),
                 ]
             )
         rows.append(row_cells)
@@ -563,10 +575,12 @@ def plot_pk_feasibility(
     """Plot log-log scatter of Secondary IC50 vs human clinical unbound Cmax."""
     title = "Clinical PK Feasibility: Unbound Cmax vs Secondary IC50"
     pts: dict[str, dict[str, Any]] = {}
+    seen_ic50s: dict[str, set[float]] = {}
 
-    def _collect(df: pd.DataFrame, source_group: str) -> None:
+    def _collect(df: pd.DataFrame, slug: str, source_group: str) -> None:
         if df.empty or "pk_unbound_cmax_uM" not in df.columns or "sec_ic50_sarcoma_median_uM" not in df.columns:
             return
+        slug_short = slug.replace("_sarcoma", "")
         for _, r in df.iterrows():
             cmax = pd.to_numeric(r.get("pk_unbound_cmax_uM"), errors="coerce")
             ic50 = pd.to_numeric(r.get("sec_ic50_sarcoma_median_uM"), errors="coerce")
@@ -574,36 +588,39 @@ def plot_pk_feasibility(
                 continue
             name = str(r.get("drug_name", "") or "").strip()
             key = name.lower()
+            seen_ic50s.setdefault(key, set()).add(round(float(ic50), 4))
             prev = pts.get(key)
             if prev is None or float(ic50) < prev["ic50"]:
                 pts[key] = {
+                    "key": key,
                     "name": name,
+                    "slug_short": slug_short,
                     "ic50": float(ic50),
                     "cmax": float(cmax),
                     "tier": str(r.get("pk_feasibility_tier", "") or ""),
                     "group": source_group,
                 }
 
-    for df in approved_dfs.values():
-        _collect(df, "Primary")
-    for df in sec_summary_dfs.values():
+    for slug, df in approved_dfs.items():
+        _collect(df, slug, "Primary")
+    for slug, df in sec_summary_dfs.items():
         if not df.empty and "sec_fdr_validated" in df.columns:
-            _collect(df[df["sec_fdr_validated"].fillna(False).astype(bool)], "SecFDR")
+            _collect(df[df["sec_fdr_validated"].fillna(False).astype(bool)], slug, "SecFDR")
 
     if not pts:
         _safe_save_empty_plot(out_path, title, "No candidates with both finite unbound Cmax and Secondary IC50.")
         return
 
-    items = list(pts.values())
+    items = sorted(pts.values(), key=lambda x: (x["ic50"], x["cmax"], x["name"].lower()))
     xs = np.array([d["ic50"] for d in items], dtype=float)
     ys = np.array([d["cmax"] for d in items], dtype=float)
 
     lo_x = max(min(xs.min() * 0.4, 0.0005), 1e-4)
-    hi_x = max(xs.max() * 2.0, max_dose_uM * 1.8)
-    lo_y = max(min(ys.min() * 0.4, lo_x), 1e-5)
-    hi_y = max(ys.max() * 2.5, hi_x * 0.5)
+    hi_x = max(xs.max() * 2.2, max_dose_uM * 2.0)
+    lo_y = max(min(ys.min() * 0.4, lo_x), 5e-5)
+    hi_y = max(ys.max() * 3.0, hi_x * 0.5)
 
-    fig, ax = plt.subplots(figsize=(8.8, 6.2))
+    fig, ax = plt.subplots(figsize=(9.0, 6.4))
     grid = np.logspace(np.log10(lo_x), np.log10(hi_x), 200)
     ax.plot(grid, grid * reachable_ratio_min, ls="--", lw=1.2, color="#2ca02c", label=f"Unbound Cmax / IC50 = {reachable_ratio_min:g}x (Reachable)")
     ax.plot(grid, grid * borderline_ratio_min, ls=":", lw=1.2, color="#f5a623", label=f"Unbound Cmax / IC50 = {borderline_ratio_min:g}x (Borderline)")
@@ -616,12 +633,34 @@ def plot_pk_feasibility(
         "Unlikely": "#d62728",
     }
     plotted_cats: set[str] = set()
+    placed_log: list[tuple[float, float]] = []
+    offset_cycle = [(5, 5), (5, -11), (-6, 7), (6, -15)]
     for d in items:
         cat = next((k for k in color_map if d["tier"].startswith(k)), "Unlikely")
         lbl = cat if cat not in plotted_cats else None
         plotted_cats.add(cat)
         ax.scatter(d["ic50"], d["cmax"], c=color_map[cat], s=68, edgecolors="white", linewidths=0.5, zorder=4, label=lbl)
-        ax.annotate(d["name"], xy=(d["ic50"], d["cmax"]), xytext=(5, 4), textcoords="offset points", fontsize=7.5, color="#222222")
+
+        lx, ly = float(np.log10(d["ic50"])), float(np.log10(d["cmax"]))
+        n_close = sum(1 for px, py in placed_log if abs(lx - px) < 0.30 and abs(ly - py) < 0.25)
+        ox, oy = offset_cycle[n_close % len(offset_cycle)]
+        ha = "right" if ox < 0 else "left"
+        placed_log.append((lx, ly))
+
+        disp_name = (
+            f"{d['name']} ({d['slug_short']})"
+            if len(seen_ic50s.get(d["key"], set())) > 1
+            else d["name"]
+        )
+        ax.annotate(
+            disp_name,
+            xy=(d["ic50"], d["cmax"]),
+            xytext=(ox, oy),
+            textcoords="offset points",
+            fontsize=7.5,
+            color="#222222",
+            ha=ha,
+        )
 
     ax.set_xscale("log")
     ax.set_yscale("log")
@@ -630,7 +669,7 @@ def plot_pk_feasibility(
     ax.set_xlabel("PRISM Secondary Median IC50 (µM, sarcoma)")
     ax.set_ylabel("Human Clinical Unbound Cmax (µM)")
     ax.set_title(title)
-    ax.legend(loc="lower right", fontsize=8, frameon=True)
+    ax.legend(loc="upper left", fontsize=8, frameon=True)
     ax.grid(True, which="major", ls=":", alpha=0.35)
     fig.tight_layout()
     fig.savefig(out_path, dpi=150)
@@ -669,7 +708,7 @@ def _build_pk_report_section(
                 _fmt_unbound_cmax(d["pk_unbound_cmax_uM"], is_upper_bound=is_upper),
                 _fmt_ic50(d["sec_ic50_sarcoma_median_uM"]),
                 _fmt_cmax_ratio(d["pk_unbound_cmax_to_ic50_ratio"], d["pk_ic50_bound_type"]),
-                _md_escape(d["pk_feasibility_tier"]),
+                _fmt_pk_tier_display(d["pk_feasibility_tier"], d["pk_notes"]),
                 src_note,
             ]
         )
@@ -1182,7 +1221,7 @@ def run_generate_report(
     )
     pk_audit: dict[str, Any] = {}
     pk_audit_path = proc_dir / "pk_audit.json"
-    if pk_audit_path.exists():
+    if config.pk.reference_csv and pk_audit_path.exists():
         pk_audit = json.loads(pk_audit_path.read_text(encoding="utf-8"))
     cohorts = summary["cohorts"]
     crispr_subtypes = cohorts["crispr"]["subtypes"]

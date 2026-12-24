@@ -121,7 +121,12 @@ def enrich_drugs_with_pk(
         total_ratio = np.nan
         bound_type = ""
 
-        if not np.isfinite(unbound_cmax):
+        if np.isfinite(ic50) and ic50 >= sec_max:
+            unbound_ratio = float(unbound_cmax / sec_max) if np.isfinite(unbound_cmax) else np.nan
+            total_ratio = float(total_cmax / sec_max) if np.isfinite(total_cmax) else np.nan
+            bound_type = "right_censored_upper_bound"
+            tier = f"Inactive in Secondary (>{sec_max:g} uM)"
+        elif not np.isfinite(unbound_cmax):
             if "gi-restricted" in notes_low or "negligible systemic" in notes_low:
                 tier = "Unlikely (Non-systemic/GI)"
             else:
@@ -130,11 +135,6 @@ def enrich_drugs_with_pk(
                 total_ratio = float(total_cmax / ic50)
         elif not np.isfinite(ic50) or ic50 <= 0.0:
             tier = "IC50 Unmeasured"
-        elif ic50 >= sec_max:
-            unbound_ratio = float(unbound_cmax / sec_max)
-            total_ratio = float(total_cmax / sec_max) if np.isfinite(total_cmax) else np.nan
-            bound_type = "right_censored_upper_bound"
-            tier = f"Inactive in Secondary (>{sec_max:g} uM)"
         else:
             unbound_ratio = float(unbound_cmax / ic50)
             total_ratio = float(total_cmax / ic50) if np.isfinite(total_cmax) else np.nan
