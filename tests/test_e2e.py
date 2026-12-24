@@ -107,3 +107,25 @@ def test_e2e_zero_significant_hits_is_safe(zero_hit_workspace) -> None:
     assert (results / "heatmap_drugs.png").exists()
     assert (results / "heatmap_targets.png").exists()
     assert (results / "run_metadata.json").exists()
+
+
+def test_e2e_separate_step_runs_populate_audits_and_common_essential_reason(mock_workspace) -> None:
+    root, cfg, _ = mock_workspace
+    # Run each step separately to verify audit JSON persistence across invocations.
+    run_pipeline(cfg, root, steps=("preprocess",))
+    run_pipeline(cfg, root, steps=("targets",))
+    run_pipeline(cfg, root, steps=("drugs",))
+    run_pipeline(cfg, root, steps=("report",))
+
+    results = root / "results"
+    meta = json.loads((results / "run_metadata.json").read_text(encoding="utf-8"))
+    assert "pan_sarcoma" in meta["exclusion_summary"]["target_audit"]
+    assert "pan_sarcoma" in meta["exclusion_summary"]["drug_audit"]
+    assert meta["exclusion_summary"]["target_audit"]["pan_sarcoma"]["n_common_essentials_excluded"] == 2
+
+    # Inject RPL5 into known_drivers check isn't needed; confirm report section 3 has no positive mean_diff.
+    report_text = (results / "report.md").read_text(encoding="utf-8")
+    sec3 = report_text.split("## 3. 肉腫特異的標的遺伝子", 1)[1].split("## 4.", 1)[0]
+    assert "CDK4" in sec3
+    assert "MDM2" in sec3
+    assert "KLF5" not in sec3

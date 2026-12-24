@@ -35,7 +35,7 @@ def download_file_atomic(
     dest: Path,
     *,
     expected_sha256: str | None = None,
-    timeout: float = 60.0,
+    timeout: float = 300.0,
     chunk_size: int = 1024 * 1024,
 ) -> Path:
     """Stream-download URL to a .part file, verify, and atomically move into place."""
@@ -84,7 +84,10 @@ def validate_csv_file(
                 f"SHA-256 mismatch for {path.name}: expected {spec.sha256}, got {actual}"
             )
 
-    header_df = pd.read_csv(path, nrows=5)
+    if path.suffix.lower() in {".txt", ".tsv"}:
+        header_df = pd.read_csv(path, sep="\t", comment="!", nrows=5)
+    else:
+        header_df = pd.read_csv(path, nrows=5)
     columns = [str(c) for c in header_df.columns]
     if len(columns) < 1:
         raise DataFetchError(f"CSV has no columns: {path}")
@@ -149,6 +152,8 @@ def fetch_all_data(
         ("prism_matrix", config.data.files.prism_matrix, True, True),
         ("prism_meta", config.data.files.prism_meta, True, False),
         ("prism_secondary", config.data.files.prism_secondary, False, False),
+        ("repurposing_hub_drugs", config.data.files.repurposing_hub_drugs, False, False),
+        ("repurposing_hub_samples", config.data.files.repurposing_hub_samples, False, False),
     ]
 
     manifest: dict[str, dict[str, object]] = {}

@@ -54,6 +54,8 @@ class DataFilesConfig(BaseModel):
         )
     )
     prism_secondary: FileSpec = Field(default_factory=FileSpec)
+    repurposing_hub_drugs: FileSpec = Field(default_factory=FileSpec)
+    repurposing_hub_samples: FileSpec = Field(default_factory=FileSpec)
 
 
 class DataConfig(BaseModel):
@@ -134,6 +136,12 @@ class ApprovalConfig(BaseModel):
             "antiseptic",
             "disinfectant",
             "dental",
+            "preservative",
+            "onychomycosis",
+            "diagnostic",
+            "imaging",
+            "radiopharmaceutical",
+            "herpes simplex",
         ]
     )
 

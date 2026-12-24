@@ -28,15 +28,19 @@ _ONCOLOGY_KEYWORDS = (
     "lymphoma",
     "melanoma",
     "myeloma",
+    "myelofibrosis",
     "tumor",
     "tumour",
     "glioma",
     "neoplasm",
+    "antineoplastic",
     "oncolog",
     "malignan",
     "mesothelioma",
     "neuroblastoma",
 )
+
+CACHE_SCHEMA_VERSION = 2
 
 
 def _utcnow_iso() -> str:
@@ -124,6 +128,8 @@ class ApprovalCache:
         entry = self._data.get(key)
         if not isinstance(entry, dict):
             return None
+        if entry.get("schema_v") != CACHE_SCHEMA_VERSION:
+            return None
         fetched_raw = entry.get("fetched_at")
         if not fetched_raw:
             return None
@@ -143,6 +149,7 @@ class ApprovalCache:
     def set(self, key: str, payload: dict[str, Any], *, now: datetime | None = None) -> None:
         ref_now = now or datetime.now(timezone.utc)
         record = dict(payload)
+        record["schema_v"] = CACHE_SCHEMA_VERSION
         record["fetched_at"] = ref_now.isoformat()
         self._data[key] = record
         self._dirty = True
@@ -202,13 +209,59 @@ def _extract_chembl_status(molecules: list[dict[str, Any]]) -> dict[str, Any] | 
     except (TypeError, ValueError):
         max_phase = 0.0
     fda_approved = (max_phase >= 4.0) and (not withdrawn_flag)
+    therapeutic_flag = mol.get("therapeutic_flag")
+    topical = mol.get("topical")
+    oral = mol.get("oral")
+    parenteral = mol.get("parenteral")
+    ind_class = mol.get("indication_class")
     return {
         "source": "chembl",
         "chembl_id": mol.get("molecule_chembl_id", ""),
         "fda_approved": fda_approved,
         "max_phase": max_phase,
         "withdrawn": withdrawn_flag,
+        "topical": bool(topical) if topical is not None else None,
+        "oral": bool(oral) if oral is not None else None,
+        "parenteral": bool(parenteral) if parenteral is not None else None,
+        "therapeutic_flag": bool(therapeutic_flag) if therapeutic_flag is not None else None,
+        "indication_class": str(ind_class).strip() if ind_class else "",
     }
+
+
+def _query_chembl_with_status(
+    *,
+    inchikey: str = "",
+    smiles: str = "",
+    drug_name_norm: str = "",
+    timeout: float = 10.0,
+    session: requests.Session | None = None,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Query ChEMBL REST API -> (result_or_none, request_succeeded)."""
+    http = session or requests
+    queries: list[dict[str, str]] = []
+    if inchikey:
+        queries.append({"molecule_structures__standard_inchi_key__exact": inchikey})
+    if smiles:
+        queries.append({"molecule_structures__canonical_smiles__exact": smiles})
+    if drug_name_norm:
+        queries.append({"pref_name__iexact": drug_name_norm})
+
+    if not queries:
+        return None, True
+
+    for params in queries:
+        try:
+            resp = http.get(CHEMBL_MOLECULE_URL, params=params, timeout=timeout)
+            resp.raise_for_status()
+            payload = resp.json()
+            molecules = payload.get("molecules", [])
+            parsed = _extract_chembl_status(molecules)
+            if parsed is not None:
+                return parsed, True
+        except Exception as exc:
+            logger.warning("ChEMBL API lookup failed (%s): %s", params, exc)
+            return None, False
+    return None, True
 
 
 def query_chembl_api(
@@ -220,39 +273,25 @@ def query_chembl_api(
     session: requests.Session | None = None,
 ) -> dict[str, Any] | None:
     """Query ChEMBL REST API by InChIKey -> SMILES -> normalized generic name."""
-    http = session or requests
-    queries: list[dict[str, str]] = []
-    if inchikey:
-        queries.append({"molecule_structures__standard_inchi_key__exact": inchikey})
-    if smiles:
-        queries.append({"molecule_structures__canonical_smiles__exact": smiles})
-    if drug_name_norm:
-        queries.append({"pref_name__iexact": drug_name_norm})
-
-    for params in queries:
-        try:
-            resp = http.get(CHEMBL_MOLECULE_URL, params=params, timeout=timeout)
-            resp.raise_for_status()
-            payload = resp.json()
-            molecules = payload.get("molecules", [])
-            parsed = _extract_chembl_status(molecules)
-            if parsed is not None:
-                return parsed
-        except Exception as exc:
-            logger.warning("ChEMBL API lookup failed (%s): %s", params, exc)
-            return None
-    return None
+    result, _ = _query_chembl_with_status(
+        inchikey=inchikey,
+        smiles=smiles,
+        drug_name_norm=drug_name_norm,
+        timeout=timeout,
+        session=session,
+    )
+    return result
 
 
-def query_kegg_api(
+def _query_kegg_with_status(
     *,
     drug_name_norm: str,
     timeout: float = 10.0,
     session: requests.Session | None = None,
-) -> dict[str, Any] | None:
-    """Optional KEGG DRUG lookup (academic/non-commercial use only)."""
+) -> tuple[dict[str, Any] | None, bool]:
+    """Optional KEGG DRUG lookup -> (result_or_none, request_succeeded)."""
     if not drug_name_norm:
-        return None
+        return None, True
     http = session or requests
     try:
         url = f"{KEGG_FIND_DRUG_URL}/{requests.utils.quote(drug_name_norm)}"
@@ -260,7 +299,7 @@ def query_kegg_api(
         resp.raise_for_status()
         text = resp.text.strip()
         if not text:
-            return None
+            return None, True
         # Check exact match in semicolon-separated synonym list on KEGG response lines.
         for line in text.splitlines():
             parts = line.split("\t", 1)
@@ -273,10 +312,26 @@ def query_kegg_api(
                     "source": "kegg",
                     "kegg_id": kegg_id.strip(),
                     "pmda_approved": True,
-                }
+                }, True
+        return None, True
     except Exception as exc:
         logger.warning("KEGG API lookup failed for %r: %s", drug_name_norm, exc)
-    return None
+        return None, False
+
+
+def query_kegg_api(
+    *,
+    drug_name_norm: str,
+    timeout: float = 10.0,
+    session: requests.Session | None = None,
+) -> dict[str, Any] | None:
+    """Optional KEGG DRUG lookup (academic/non-commercial use only)."""
+    result, _ = _query_kegg_with_status(
+        drug_name_norm=drug_name_norm,
+        timeout=timeout,
+        session=session,
+    )
+    return result
 
 
 def _make_cache_key(inchikey: str, smiles: str, drug_name_norm: str) -> str:
@@ -291,17 +346,19 @@ def _classify_repurposing_status(
     *,
     is_approved: bool,
     is_known_sarcoma_drug: bool,
-    pmda_approved: bool,
-    fda_approved: bool,
+    pmda_status: str,
+    fda_status: str,
 ) -> str:
     if not is_approved:
         return "not_approved"
     if is_known_sarcoma_drug:
         return "known_sarcoma_standard"
-    if pmda_approved:
+    if pmda_status == "approved":
         return "jp_approved_offlabel"
-    if fda_approved and not pmda_approved:
-        return "fda_approved_jp_unapproved"
+    if fda_status == "approved":
+        if pmda_status == "not_approved":
+            return "fda_approved_jp_unapproved"
+        return "fda_approved_jp_unchecked"
     return "approved_other_or_unknown"
 
 
@@ -322,6 +379,8 @@ def enrich_drug_approval(
             ("is_approved_from_phase", False),
             ("fda_approved", False),
             ("pmda_approved", False),
+            ("fda_status", "unchecked"),
+            ("pmda_status", "unchecked"),
             ("is_approved", False),
             ("approved_indications", ""),
             ("is_oncology", False),
@@ -335,6 +394,7 @@ def enrich_drug_approval(
 
     a_cfg: ApprovalConfig = config.approval
     ref_path = (base_dir / a_cfg.reference_csv) if a_cfg.reference_csv else None
+    ref_loaded = bool(ref_path is not None and ref_path.exists())
     ref_by_ik, ref_by_name = load_local_reference(ref_path)
 
     cache_path = base_dir / a_cfg.cache_path
@@ -348,157 +408,205 @@ def enrich_drug_approval(
     n_cache_hits = 0
     n_promoted_approved = 0
 
-    rows_out: list[dict[str, Any]] = []
-    for _, row in df.iterrows():
-        phase_raw = str(row.get("clinical_phase_raw", "") or "")
-        phase_norm, is_app_phase, is_withdrawn = normalize_clinical_phase(phase_raw)
+    owned_session: requests.Session | None = None
+    active_session: Any = session
+    if active_session is None and (a_cfg.enable_chembl_api or a_cfg.enable_kegg_api):
+        owned_session = requests.Session()
+        active_session = owned_session
 
-        inchikey = str(row.get("inchikey", "") or "").strip().upper()
-        if inchikey == "NAN":
-            inchikey = ""
-        smiles = str(row.get("smiles", "") or "").strip()
-        if smiles.lower() == "nan":
-            smiles = ""
-        drug_name = str(row.get("drug_name", "") or "").strip()
-        drug_name_norm = str(row.get("drug_name_norm", "") or "").strip() or normalize_drug_name(
-            drug_name
-        )
-        indication = str(row.get("indication", "") or "").strip()
-        if indication.lower() == "nan":
-            indication = ""
-        moa = str(row.get("moa", "") or "").strip()
-        if moa.lower() == "nan":
-            moa = ""
-        route = str(row.get("route", "") or "").strip()
-        if route.lower() == "nan":
-            route = ""
+    try:
+        rows_out: list[dict[str, Any]] = []
+        for _, row in df.iterrows():
+            phase_raw = str(row.get("clinical_phase_raw", "") or "")
+            phase_norm, is_app_phase, is_withdrawn = normalize_clinical_phase(phase_raw)
 
-        sources: list[str] = ["clinical_phase"]
-        fda_approved = False
-        pmda_approved = False
-        is_oncology_ref = False
-        is_sarcoma_ref = False
-        approved_indications = indication
-
-        # 1. Local PMDA reference (always checked first, exact key match).
-        ref_hit = ref_by_ik.get(inchikey) if inchikey else None
-        if ref_hit is None and drug_name_norm:
-            ref_hit = ref_by_name.get(drug_name_norm)
-        if ref_hit is not None:
-            sources.append("local_reference")
-            pmda_approved = bool(ref_hit["pmda_approved"])
-            is_oncology_ref = bool(ref_hit["is_oncology"])
-            is_sarcoma_ref = bool(ref_hit["is_sarcoma_approved"])
-            if ref_hit["approved_indications"]:
-                approved_indications = ref_hit["approved_indications"]
-            if ref_hit["route"] and not route:
-                route = ref_hit["route"]
-
-        # 2. External API lookup only for promising sarcoma-sensitive candidates.
-        fdr_val = float(row.get("fdr", 1.0)) if pd.notna(row.get("fdr", 1.0)) else 1.0
-        p_val = float(row.get("p_value", 1.0)) if pd.notna(row.get("p_value", 1.0)) else 1.0
-        mean_diff = float(row.get("mean_diff", 0.0)) if pd.notna(row.get("mean_diff", 0.0)) else 0.0
-        should_lookup = (
-            (a_cfg.enable_chembl_api or a_cfg.enable_kegg_api)
-            and (not is_withdrawn)
-            and mean_diff < 0.0
-            and (
-                fdr_val < config.statistics.api_lookup_fdr_threshold
-                or p_val < config.statistics.exploratory_p_threshold
+            inchikey = str(row.get("inchikey", "") or "").strip().upper()
+            if inchikey == "NAN":
+                inchikey = ""
+            smiles = str(row.get("smiles", "") or "").strip()
+            if smiles.lower() == "nan":
+                smiles = ""
+            drug_name = str(row.get("drug_name", "") or "").strip()
+            drug_name_norm = str(row.get("drug_name_norm", "") or "").strip() or normalize_drug_name(
+                drug_name
             )
-        )
+            indication = str(row.get("indication", "") or "").strip()
+            if indication.lower() == "nan":
+                indication = ""
+            moa = str(row.get("moa", "") or "").strip()
+            if moa.lower() == "nan":
+                moa = ""
+            route = str(row.get("route", "") or "").strip()
+            if route.lower() == "nan":
+                route = ""
 
-        if should_lookup:
-            cache_key = _make_cache_key(inchikey, smiles, drug_name_norm)
-            cached = cache.get(cache_key)
-            if cached is not None:
-                n_cache_hits += 1
-                chembl_info = cached.get("chembl")
-                kegg_info = cached.get("kegg")
-            else:
-                n_api_looked_up += 1
-                chembl_info = None
-                kegg_info = None
-                if a_cfg.enable_chembl_api:
-                    chembl_info = query_chembl_api(
-                        inchikey=inchikey,
-                        smiles=smiles,
-                        drug_name_norm=drug_name_norm,
-                        timeout=a_cfg.api_timeout_seconds,
-                        session=session,
-                    )
-                    if a_cfg.api_rate_limit_sleep_seconds > 0:
-                        sleep_fn(a_cfg.api_rate_limit_sleep_seconds)
-                if a_cfg.enable_kegg_api:
-                    kegg_info = query_kegg_api(
-                        drug_name_norm=drug_name_norm,
-                        timeout=a_cfg.api_timeout_seconds,
-                        session=session,
-                    )
-                    if a_cfg.api_rate_limit_sleep_seconds > 0:
-                        sleep_fn(a_cfg.api_rate_limit_sleep_seconds)
-                # Cache even partial results only when at least one API answered,
-                # so transient offline failures can be retried on a future online run.
-                if chembl_info is not None or kegg_info is not None:
-                    cache.set(cache_key, {"chembl": chembl_info, "kegg": kegg_info})
-
-            if isinstance(chembl_info, dict):
-                sources.append("chembl")
-                if chembl_info.get("withdrawn"):
-                    is_withdrawn = True
-                if chembl_info.get("fda_approved"):
-                    fda_approved = True
-            if isinstance(kegg_info, dict):
-                sources.append("kegg")
-                if kegg_info.get("pmda_approved"):
-                    pmda_approved = True
-
-        # Promote Phase 2/3 -> Approved if FDA/PMDA verified & not withdrawn.
-        if is_withdrawn:
-            is_approved = False
-            phase_norm = "Withdrawn"
+            sources: list[str] = ["clinical_phase"]
             fda_approved = False
             pmda_approved = False
-        else:
-            is_approved = is_app_phase or fda_approved or pmda_approved
-            if is_approved and not is_app_phase:
-                n_promoted_approved += 1
-                phase_norm = "Approved"
+            fda_status = "unchecked"
+            pmda_status = "not_approved" if ref_loaded else "unchecked"
+            is_oncology_ref = False
+            is_sarcoma_ref = False
+            approved_indications = indication
+            chembl_non_systemic = False
+            chembl_indication_class = ""
 
-        is_known_sarcoma_drug = is_sarcoma_ref or (drug_name_norm in known_sarcoma_set)
-        is_onc = has_oncology_indication(approved_indications, is_oncology_flag=is_oncology_ref)
-        non_sys = is_non_systemic(
-            route=route,
-            indication=approved_indications,
-            moa=moa,
-            keywords=a_cfg.non_systemic_keywords,
-        )
-        rep_status = _classify_repurposing_status(
-            is_approved=is_approved,
-            is_known_sarcoma_drug=is_known_sarcoma_drug,
-            pmda_approved=pmda_approved,
-            fda_approved=fda_approved,
-        )
+            # 1. Local PMDA reference (always checked first, exact key match).
+            ref_hit = ref_by_ik.get(inchikey) if inchikey else None
+            if ref_hit is None and drug_name_norm:
+                ref_hit = ref_by_name.get(drug_name_norm)
+            if ref_hit is not None:
+                sources.append("local_reference")
+                pmda_approved = bool(ref_hit["pmda_approved"])
+                pmda_status = "approved" if pmda_approved else "not_approved"
+                is_oncology_ref = bool(ref_hit["is_oncology"])
+                is_sarcoma_ref = bool(ref_hit["is_sarcoma_approved"])
+                if ref_hit["approved_indications"]:
+                    approved_indications = ref_hit["approved_indications"]
+                if ref_hit["route"] and not route:
+                    route = ref_hit["route"]
 
-        # Deduplicate sources preserving order.
-        unique_sources = list(dict.fromkeys(sources))
+            # 2. External API lookup only for promising non-pan-toxic sarcoma-sensitive hits.
+            fdr_val = float(row.get("fdr", 1.0)) if pd.notna(row.get("fdr", 1.0)) else 1.0
+            mean_diff = float(row.get("mean_diff", 0.0)) if pd.notna(row.get("mean_diff", 0.0)) else 0.0
+            is_pan_toxic_flag = bool(row.get("is_pan_toxic", False))
+            should_lookup = (
+                (a_cfg.enable_chembl_api or a_cfg.enable_kegg_api)
+                and (not is_withdrawn)
+                and (not is_pan_toxic_flag)
+                and mean_diff < 0.0
+                and fdr_val < config.statistics.api_lookup_fdr_threshold
+            )
 
-        rows_out.append(
-            {
-                "clinical_phase_norm": phase_norm,
-                "is_withdrawn": is_withdrawn,
-                "is_approved_from_phase": is_app_phase,
-                "fda_approved": fda_approved,
-                "pmda_approved": pmda_approved,
-                "is_approved": is_approved,
-                "approved_indications": approved_indications,
-                "is_oncology": is_onc,
-                "is_known_sarcoma_drug": is_known_sarcoma_drug,
-                "is_topical_or_non_systemic": non_sys,
-                "approval_source": "+".join(unique_sources),
-                "clinical_repurposing_status": rep_status,
-            }
-        )
+            if should_lookup:
+                cache_key = _make_cache_key(inchikey, smiles, drug_name_norm)
+                cached = cache.get(cache_key)
+                if cached is not None:
+                    n_cache_hits += 1
+                    chembl_info = cached.get("chembl")
+                    kegg_info = cached.get("kegg")
+                    chembl_ok = bool(cached.get("chembl_ok", True))
+                    kegg_ok = bool(cached.get("kegg_ok", True))
+                else:
+                    n_api_looked_up += 1
+                    chembl_info = None
+                    kegg_info = None
+                    chembl_ok = True
+                    kegg_ok = True
+                    if a_cfg.enable_chembl_api:
+                        chembl_info, chembl_ok = _query_chembl_with_status(
+                            inchikey=inchikey,
+                            smiles=smiles,
+                            drug_name_norm=drug_name_norm,
+                            timeout=a_cfg.api_timeout_seconds,
+                            session=active_session,
+                        )
+                        if a_cfg.api_rate_limit_sleep_seconds > 0:
+                            sleep_fn(a_cfg.api_rate_limit_sleep_seconds)
+                    if a_cfg.enable_kegg_api:
+                        kegg_info, kegg_ok = _query_kegg_with_status(
+                            drug_name_norm=drug_name_norm,
+                            timeout=a_cfg.api_timeout_seconds,
+                            session=active_session,
+                        )
+                        if a_cfg.api_rate_limit_sleep_seconds > 0:
+                            sleep_fn(a_cfg.api_rate_limit_sleep_seconds)
+                    # Cache both positive hits and confirmed HTTP-200 misses; do not cache
+                    # transient network/HTTP errors so future online runs can retry.
+                    if chembl_ok and kegg_ok:
+                        cache.set(
+                            cache_key,
+                            {
+                                "chembl": chembl_info,
+                                "kegg": kegg_info,
+                                "chembl_ok": chembl_ok,
+                                "kegg_ok": kegg_ok,
+                            },
+                        )
+
+                if a_cfg.enable_chembl_api and chembl_ok:
+                    if isinstance(chembl_info, dict):
+                        sources.append("chembl")
+                        if chembl_info.get("withdrawn"):
+                            is_withdrawn = True
+                        fda_approved = bool(chembl_info.get("fda_approved"))
+                        fda_status = "approved" if fda_approved else "not_approved"
+                        # ChEMBL route / diagnostic flags (no extra API call).
+                        topical = chembl_info.get("topical")
+                        oral = chembl_info.get("oral")
+                        parenteral = chembl_info.get("parenteral")
+                        therapeutic_flag = chembl_info.get("therapeutic_flag")
+                        if (topical is True and not oral and not parenteral) or (
+                            therapeutic_flag is False
+                        ):
+                            chembl_non_systemic = True
+                        chembl_indication_class = str(chembl_info.get("indication_class", "") or "")
+                    else:
+                        fda_status = "not_approved"
+
+                if a_cfg.enable_kegg_api and kegg_ok:
+                    if isinstance(kegg_info, dict):
+                        sources.append("kegg")
+                        if kegg_info.get("pmda_approved"):
+                            pmda_approved = True
+                            pmda_status = "approved"
+                    elif not ref_loaded and pmda_status == "unchecked":
+                        pmda_status = "not_approved"
+
+            # Promote Phase 2/3 -> Approved if FDA/PMDA verified & not withdrawn.
+            if is_withdrawn:
+                is_approved = False
+                phase_norm = "Withdrawn"
+                fda_approved = False
+                pmda_approved = False
+                fda_status = "not_approved" if fda_status == "approved" else fda_status
+                pmda_status = "not_approved" if pmda_status == "approved" else pmda_status
+            else:
+                is_approved = is_app_phase or fda_approved or pmda_approved
+                if is_approved and not is_app_phase:
+                    n_promoted_approved += 1
+                    phase_norm = "Approved"
+
+            is_known_sarcoma_drug = is_sarcoma_ref or (drug_name_norm in known_sarcoma_set)
+            combined_ind = " ".join([approved_indications, chembl_indication_class]).strip()
+            is_onc = has_oncology_indication(combined_ind, is_oncology_flag=is_oncology_ref)
+            non_sys = chembl_non_systemic or is_non_systemic(
+                route=route,
+                indication=combined_ind,
+                moa=moa,
+                keywords=a_cfg.non_systemic_keywords,
+            )
+            rep_status = _classify_repurposing_status(
+                is_approved=is_approved,
+                is_known_sarcoma_drug=is_known_sarcoma_drug,
+                pmda_status=pmda_status,
+                fda_status=fda_status,
+            )
+
+            # Deduplicate sources preserving order.
+            unique_sources = list(dict.fromkeys(sources))
+
+            rows_out.append(
+                {
+                    "clinical_phase_norm": phase_norm,
+                    "is_withdrawn": is_withdrawn,
+                    "is_approved_from_phase": is_app_phase,
+                    "fda_approved": fda_approved,
+                    "pmda_approved": pmda_approved,
+                    "fda_status": fda_status,
+                    "pmda_status": pmda_status,
+                    "is_approved": is_approved,
+                    "approved_indications": approved_indications,
+                    "is_oncology": is_onc,
+                    "is_known_sarcoma_drug": is_known_sarcoma_drug,
+                    "is_topical_or_non_systemic": non_sys,
+                    "approval_source": "+".join(unique_sources),
+                    "clinical_repurposing_status": rep_status,
+                }
+            )
+    finally:
+        if owned_session is not None:
+            owned_session.close()
 
     cache.save()
     enrichment_df = pd.DataFrame(rows_out, index=df.index)

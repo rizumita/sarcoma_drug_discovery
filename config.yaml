@@ -6,7 +6,7 @@ data:
   files:
     model:
       filename: "Model.csv"
-      url: null
+      url: "https://ndownloader.figshare.com/files/51065297"
       required_columns:
         - "ModelID"
         - "OncotreeLineage"
@@ -15,32 +15,38 @@ data:
       sha256: null
     crispr_effect:
       filename: "CRISPRGeneEffect.csv"
-      url: null
+      url: "https://ndownloader.figshare.com/files/51064667"
       required_columns: []
       sha256: null
     common_essentials:
       filename: "CRISPRInferredCommonEssentials.csv"
-      url: null
+      url: "https://ndownloader.figshare.com/files/51064916"
       required_columns: []
       sha256: null
     prism_matrix:
       filename: "Repurposing_Public_24Q2_Extended_Primary_Data_Matrix.csv"
-      url: null
-      matrix_orientation: "auto"
+      url: "https://ndownloader.figshare.com/files/46630984"
+      matrix_orientation: "features_x_models"
       id_column: "ModelID"
       sha256: null
     prism_meta:
       filename: "Repurposing_Public_24Q2_Extended_Primary_Compound_List.csv"
-      url: null
-      required_columns:
-        - "broad_id"
-        - "name"
-        - "moa"
-        - "target"
+      url: "https://ndownloader.figshare.com/files/46630981"
+      required_columns: []
       sha256: null
     prism_secondary:
       filename: null
       url: null
+      sha256: null
+    repurposing_hub_drugs:
+      filename: "repurposing_drugs_20200324.txt"
+      url: "https://s3.amazonaws.com/data.clue.io/repurposing/downloads/repurposing_drugs_20200324.txt"
+      required_columns: []
+      sha256: null
+    repurposing_hub_samples:
+      filename: "repurposing_samples_20200324.txt"
+      url: "https://s3.amazonaws.com/data.clue.io/repurposing/downloads/repurposing_samples_20200324.txt"
+      required_columns: []
       sha256: null
 
 cohort:
@@ -49,6 +55,11 @@ cohort:
     - "Bone"
   exclude_primary_diseases:
     - "Non-Cancerous"
+    # Benign / intermediate or clinically distinct non-sarcoma entities in Soft Tissue / Bone:
+    - "Desmoid/Aggressive Fibromatosis"
+    - "Giant Cell Tumor of Bone"
+    - "Chordoma"
+    - "Rhabdoid Cancer"
   exclude_model_types: []
   control_exclude_lineages:
     - "Soft Tissue"
@@ -61,7 +72,7 @@ cohort:
   subtype_split_diseases: []
   min_samples_sarcoma: 5
   min_samples_control: 20
-  deduplicate_by_patient: false
+  deduplicate_by_patient: true
 
 statistics:
   primary_test: "welch_t"
@@ -94,6 +105,12 @@ approval:
     - "antiseptic"
     - "disinfectant"
     - "dental"
+    - "preservative"
+    - "onychomycosis"
+    - "diagnostic"
+    - "imaging"
+    - "radiopharmaceutical"
+    - "herpes simplex"
 
 positive_controls:
   known_sarcoma_drugs:

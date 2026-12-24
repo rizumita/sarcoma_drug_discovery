@@ -256,8 +256,10 @@ def plot_subtype_heatmap(
     ax.set_title(title)
     ax.set_xlabel("Subtype")
     ax.set_ylabel("")
-    fig.tight_layout()
-    fig.savefig(out_path, dpi=150)
+    ax.tick_params(axis="x", labelrotation=30)
+    for lbl in ax.get_xticklabels():
+        lbl.set_horizontalalignment("right")
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
 
 
@@ -292,6 +294,25 @@ def _markdown_table(headers: list[str], rows: list[list[str]]) -> str:
     return "\n".join(lines)
 
 
+def _format_approval_cell(row: pd.Series, status_col: str, bool_col: str) -> str:
+    if status_col in row.index and pd.notna(row.get(status_col)):
+        st = str(row.get(status_col)).strip().lower()
+        if st == "approved":
+            return "○"
+        if st == "not_approved":
+            return "×"
+        if st == "unchecked":
+            return "未照合"
+    return "○" if bool(row.get(bool_col, False)) else "未照合"
+
+
+def _format_indication(val: object) -> str:
+    text = "" if val is None or (isinstance(val, float) and np.isnan(val)) else str(val).strip()
+    if not text or text.lower() == "nan":
+        return ""
+    return _md_escape(text.replace("|", ", "))
+
+
 def _build_drug_table(df: pd.DataFrame) -> str:
     headers = [
         "薬剤名",
@@ -318,9 +339,9 @@ def _build_drug_table(df: pd.DataFrame) -> str:
                 _md_escape(r.get("drug_name", "")),
                 _md_escape(r.get("tier", "")),
                 _md_escape(r.get("clinical_repurposing_status", "")),
-                "○" if bool(r.get("fda_approved", False)) else "－",
-                "○" if bool(r.get("pmda_approved", False)) else "－",
-                _md_escape(ind),
+                _format_approval_cell(r, "fda_status", "fda_approved"),
+                _format_approval_cell(r, "pmda_status", "pmda_approved"),
+                _format_indication(ind),
                 _md_escape(r.get("target", "")),
                 _md_escape(r.get("matched_targets", "")),
                 str(int(r.get("n_targets", 0))) if pd.notna(r.get("n_targets")) else "0",
@@ -395,7 +416,9 @@ def _build_positive_control_section(
     config: PipelineConfig,
     drug_dfs: dict[str, pd.DataFrame],
     target_dfs: dict[str, pd.DataFrame],
+    common_essentials: set[str] | None = None,
 ) -> str:
+    essentials_upper = {g.strip().upper() for g in (common_essentials or set())}
     lines: list[str] = []
     primary_drug_df = drug_dfs.get("pan_sarcoma")
     if primary_drug_df is None and drug_dfs:
@@ -446,12 +469,14 @@ def _build_positive_control_section(
                     break
         if t_df is None or t_df.empty:
             for g in genes:
-                driver_rows.append([sub_key, g, "対象外/不足", "－", "－", "－"])
+                note = "共通必須として除外 (Common Essential)" if g.upper() in essentials_upper else "対象外/不足"
+                driver_rows.append([sub_key, g, note, "－", "－", "－"])
             continue
         for g in genes:
             m = t_df[t_df["gene_symbol"].astype(str).str.upper() == g.upper()]
             if m.empty:
-                driver_rows.append([used_slug, g, "未検出/除外", "－", "－", "－"])
+                note = "共通必須として除外 (Common Essential)" if g.upper() in essentials_upper else "未検出/除外"
+                driver_rows.append([used_slug, g, note, "－", "－", "－"])
             else:
                 r = m.iloc[0]
                 driver_rows.append(
@@ -484,6 +509,15 @@ def run_generate_report(
     results_dir.mkdir(parents=True, exist_ok=True)
 
     summary = json.loads((proc_dir / "preprocess_summary.json").read_text(encoding="utf-8"))
+    common_essentials = set(summary.get("common_essentials", []))
+    if target_audit is None:
+        ta_path = proc_dir / "target_audit.json"
+        if ta_path.exists():
+            target_audit = json.loads(ta_path.read_text(encoding="utf-8"))
+    if drug_audit is None:
+        da_path = proc_dir / "drug_audit.json"
+        if da_path.exists():
+            drug_audit = json.loads(da_path.read_text(encoding="utf-8"))
     cohorts = summary["cohorts"]
     crispr_subtypes = cohorts["crispr"]["subtypes"]
     prism_subtypes = cohorts["prism"]["subtypes"]
@@ -603,7 +637,9 @@ def run_generate_report(
             "",
             "## 2. ポジティブコントロール妥当性確認",
             "",
-            _build_positive_control_section(config, drug_dfs, target_dfs),
+            _build_positive_control_section(
+                config, drug_dfs, target_dfs, common_essentials=common_essentials
+            ),
             "",
             f"## 3. 肉腫特異的標的遺伝子 Top {config.report.top_targets_n}",
             "",
@@ -611,7 +647,11 @@ def run_generate_report(
     )
 
     if not primary_target_df.empty:
-        report_lines.append(_build_target_table(primary_target_df.head(config.report.top_targets_n)))
+        vuln_df = primary_target_df[pd.to_numeric(primary_target_df["mean_diff"], errors="coerce") < 0.0]
+        if not vuln_df.empty:
+            report_lines.append(_build_target_table(vuln_df.head(config.report.top_targets_n)))
+        else:
+            report_lines.append("肉腫脆弱性方向（`mean_diff < 0`）の標的遺伝子はありません。")
     else:
         report_lines.append("CRISPR 標的遺伝子データがありません。")
 
@@ -663,6 +703,51 @@ def run_generate_report(
             f"- PRISM 閾値: `mean_diff <= {config.statistics.prism.mean_diff_max}`, `control_median >= {config.statistics.prism.control_median_min}`（未満は汎毒性 `is_pan_toxic = True`）",
             "",
             "> **交絡因子の注記**: 細胞増殖速度（倍加時間）、培養形態（`GrowthPattern`: 接着/懸濁）、患者年齢層（小児・AYA系 vs 成人）は Phase 1 では統計的に調整されていません。",
+        ]
+    )
+
+    # Subtype-specific highlight subsections (approved drugs Top 10 & priority targets Top 10).
+    sub_idx = 1
+    for slug in all_slugs:
+        if slug == "pan_sarcoma":
+            continue
+        sub_app = approved_dfs.get(slug, pd.DataFrame())
+        sub_tgt = target_dfs.get(slug, pd.DataFrame())
+        sub_pri_tgt = (
+            sub_tgt[sub_tgt["is_priority_target"].astype(bool)]
+            if (not sub_tgt.empty and "is_priority_target" in sub_tgt.columns)
+            else pd.DataFrame()
+        )
+        if sub_app.empty and sub_pri_tgt.empty:
+            continue
+        label = (
+            crispr_subtypes.get(slug, {}).get("label")
+            or prism_subtypes.get(slug, {}).get("label")
+            or slug
+        )
+        report_lines.extend(["", f"### 5.{sub_idx} {label} (`{slug}`)", ""])
+        if not sub_app.empty:
+            report_lines.extend(
+                [
+                    "#### 承認済み既存薬 Top 10",
+                    "",
+                    _build_drug_table(sub_app.head(10)),
+                    "",
+                ]
+            )
+        if not sub_pri_tgt.empty:
+            report_lines.extend(
+                [
+                    "#### 優先標的遺伝子 Top 10",
+                    "",
+                    _build_target_table(sub_pri_tgt.head(10)),
+                    "",
+                ]
+            )
+        sub_idx += 1
+
+    report_lines.extend(
+        [
             "",
             "## 6. 解析の限界（Limitations）と Phase 2 推奨事項",
             "",
@@ -703,7 +788,7 @@ def run_generate_report(
     }
     metadata_path = results_dir / "run_metadata.json"
     metadata_path.write_text(
-        json.dumps(run_metadata, indent=2, ensure_ascii=False),
+        json.dumps(run_metadata, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
     generated["run_metadata"] = metadata_path

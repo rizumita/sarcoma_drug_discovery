@@ -67,6 +67,7 @@ _SALT_PATTERN = re.compile(
 )
 
 _GENE_COL_PATTERN = re.compile(r"^\s*([^\s(]+)\s*(?:\((\d+)\))?\s*$")
+_BROAD_CORE_PATTERN = re.compile(r"^(?:BRD:)?(BRD-[A-Za-z0-9]{9})(?:-|$)", flags=re.IGNORECASE)
 
 _PHASE_PRIORITY_ORDER = {
     "withdrawn": 100,
@@ -80,11 +81,32 @@ _PHASE_PRIORITY_ORDER = {
 }
 
 
-def slugify_subtype(name: str) -> str:
-    """Convert subtype name into a lowercase filesystem-safe slug."""
+def slugify_subtype(name: str, max_len: int = 48) -> str:
+    """Convert subtype name into a lowercase filesystem-safe slug, bounded to max_len."""
     slug = re.sub(r"[^a-z0-9]+", "_", str(name).strip().lower())
     slug = re.sub(r"_+", "_", slug).strip("_")
-    return slug or "unknown"
+    if not slug:
+        return "unknown"
+    if len(slug) <= max_len:
+        return slug
+    # Trim cleanly at an underscore word boundary when possible.
+    cut = slug[:max_len].rstrip("_")
+    if "_" in cut:
+        boundary = cut.rsplit("_", 1)[0]
+        if len(boundary) >= max_len // 2:
+            cut = boundary
+    return cut.strip("_") or slug[:max_len]
+
+
+def extract_broad_core_id(broad_id: str | None) -> str:
+    """Extract 13-char compound core ID 'BRD-XXXXXXXXX' from a full Broad sample ID."""
+    if broad_id is None or (isinstance(broad_id, float) and np.isnan(broad_id)):
+        return ""
+    text = str(broad_id).strip()
+    match = _BROAD_CORE_PATTERN.match(text)
+    if match:
+        return match.group(1).upper()
+    return ""
 
 
 def normalize_drug_name(name: str | None) -> str:
@@ -390,6 +412,58 @@ def _merge_delimited_unique(values: pd.Series) -> str:
     return ", ".join(seen)
 
 
+def _normalize_prism_meta_columns(prism_meta: pd.DataFrame) -> pd.DataFrame:
+    """Normalize PRISM 24Q2 / legacy metadata column aliases to canonical schema."""
+    meta = prism_meta.copy()
+    meta.columns = [str(c).strip() for c in meta.columns]
+    col_lookup = {c.lower(): c for c in meta.columns}
+
+    def _pick(aliases: tuple[str, ...]) -> pd.Series | None:
+        for alias in aliases:
+            actual = col_lookup.get(alias.lower())
+            if actual is not None:
+                return meta[actual]
+        return None
+
+    out = meta.copy()
+
+    # column_name: prefer explicit column_name, fallback to PRISM 24Q2 IDs.
+    if "column_name" not in out.columns:
+        ids_s = _pick(("IDs",))
+        if ids_s is not None:
+            out["column_name"] = ids_s.fillna("").astype(str).str.strip()
+
+    # broad_id: prefer explicit broad_id, fallback to IDs stripped of leading 'BRD:'.
+    if "broad_id" not in out.columns:
+        ids_s = _pick(("IDs",))
+        if ids_s is not None:
+            out["broad_id"] = (
+                ids_s.fillna("")
+                .astype(str)
+                .str.strip()
+                .str.replace(r"^BRD:", "", regex=True)
+            )
+        else:
+            out["broad_id"] = ""
+
+    # name, moa, target aliases.
+    if "name" not in out.columns:
+        s = _pick(("Drug.Name", "pert_iname"))
+        out["name"] = s if s is not None else ""
+    if "moa" not in out.columns:
+        s = _pick(("MOA",))
+        out["moa"] = s if s is not None else ""
+    if "target" not in out.columns:
+        s = _pick(("repurposing_target",))
+        out["target"] = s if s is not None else ""
+    if "indication" not in out.columns:
+        s = _pick(("indication", "disease_area"))
+        if s is not None:
+            out["indication"] = s
+
+    return out
+
+
 def aggregate_prism_compounds(
     prism_matrix: pd.DataFrame,
     prism_meta: pd.DataFrame,
@@ -398,8 +472,7 @@ def aggregate_prism_compounds(
 
     Uses exact ID/name matching only (no substring matching).
     """
-    meta = prism_meta.copy()
-    meta.columns = [str(c).strip() for c in meta.columns]
+    meta = _normalize_prism_meta_columns(prism_meta)
     meta["broad_id"] = meta["broad_id"].fillna("").astype(str).str.strip()
     meta["name"] = meta["name"].fillna("").astype(str).str.strip()
     if "column_name" in meta.columns:
@@ -426,7 +499,8 @@ def aggregate_prism_compounds(
         if norm and norm not in name_norm_to_meta_idx:
             name_norm_to_meta_idx[norm] = int(idx)
 
-    # Map each matrix feature column to a canonical compound_key.
+    # Map each matrix feature column to a canonical grouping key so that
+    # batch/salt variants (different full broad_ids) collapse into 1 compound entry.
     feature_mapping: dict[str, tuple[str, int | None]] = {}
     unmatched_count = 0
     for col in feature_cols:
@@ -445,23 +519,32 @@ def aggregate_prism_compounds(
             broad_id = str(row.get("broad_id", "") or "").strip()
             drug_name = str(row.get("name", "") or "").strip()
             norm_name = normalize_drug_name(drug_name)
-            compound_key = broad_id if broad_id else (norm_name or col)
+            core_id = extract_broad_core_id(broad_id)
+            if norm_name:
+                group_key = f"name:{norm_name}"
+            elif core_id:
+                group_key = f"core:{core_id}"
+            elif broad_id:
+                group_key = f"brd:{broad_id}"
+            else:
+                group_key = f"col:{col}"
         else:
-            compound_key = col
+            group_key = f"col:{col}"
             unmatched_count += 1
-        feature_mapping[col] = (compound_key, meta_idx)
+        feature_mapping[col] = (group_key, meta_idx)
 
-    # Group matrix columns by canonical compound_key and take per-cell-line median.
-    key_to_cols: dict[str, list[str]] = {}
-    key_to_meta_rows: dict[str, list[int]] = {}
+    # Group matrix columns by canonical group_key and take per-cell-line median.
+    group_to_cols: dict[str, list[str]] = {}
+    group_to_meta_rows: dict[str, list[int]] = {}
     for col in feature_cols:
-        key, meta_idx = feature_mapping[col]
-        key_to_cols.setdefault(key, []).append(col)
+        gkey, meta_idx = feature_mapping[col]
+        group_to_cols.setdefault(gkey, []).append(col)
         if meta_idx is not None:
-            key_to_meta_rows.setdefault(key, []).append(meta_idx)
+            group_to_meta_rows.setdefault(gkey, []).append(meta_idx)
 
     agg_series: dict[str, pd.Series] = {}
     meta_records: list[dict[str, object]] = []
+    used_compound_keys: set[str] = set()
 
     optional_cols = ["clinical_phase", "indication", "inchikey", "smiles", "pubchem_cid", "route"]
     # Support case-insensitive column aliases commonly seen in DepMap/PRISM releases.
@@ -473,17 +556,20 @@ def aggregate_prism_compounds(
             return pd.Series([], dtype=object)
         return meta.loc[row_indices, actual]
 
-    for key in sorted(key_to_cols.keys()):
-        cols = key_to_cols[key]
-        if len(cols) == 1:
-            agg_series[key] = prism_matrix[cols[0]]
-        else:
-            agg_series[key] = prism_matrix[cols].median(axis=1, skipna=True)
+    for gkey in sorted(group_to_cols.keys()):
+        cols = group_to_cols[gkey]
+        m_indices = sorted(set(group_to_meta_rows.get(gkey, [])))
 
-        m_indices = sorted(set(key_to_meta_rows.get(key, [])))
         if m_indices:
-            drug_name = _first_non_empty(meta.loc[m_indices, "name"]) or key
-            broad_id = _first_non_empty(meta.loc[m_indices, "broad_id"])
+            broad_ids = sorted(
+                {
+                    str(b).strip()
+                    for b in meta.loc[m_indices, "broad_id"].dropna().astype(str)
+                    if str(b).strip()
+                }
+            )
+            broad_id = broad_ids[0] if broad_ids else ""
+            drug_name = _first_non_empty(meta.loc[m_indices, "name"]) or broad_id or gkey
             moa = _merge_delimited_unique(meta.loc[m_indices, "moa"])
             target = _merge_delimited_unique(meta.loc[m_indices, "target"])
             phase = _merge_phase_values(_get_col(m_indices, "clinical_phase"))
@@ -493,7 +579,8 @@ def aggregate_prism_compounds(
             pubchem_cid = _first_non_empty(_get_col(m_indices, "pubchem_cid"))
             route = _first_non_empty(_get_col(m_indices, "route"))
         else:
-            drug_name = key
+            raw_col = gkey.split(":", 1)[1] if ":" in gkey else gkey
+            drug_name = raw_col
             broad_id = ""
             moa = ""
             target = ""
@@ -504,8 +591,25 @@ def aggregate_prism_compounds(
             pubchem_cid = ""
             route = ""
 
+        # Representative compound_key: lexicographically smallest broad_id if present, else fallback.
+        if broad_id:
+            compound_key = broad_id
+        else:
+            compound_key = gkey.split(":", 1)[1] if ":" in gkey else gkey
+        if compound_key in used_compound_keys:
+            suffix = 2
+            while f"{compound_key}_{suffix}" in used_compound_keys:
+                suffix += 1
+            compound_key = f"{compound_key}_{suffix}"
+        used_compound_keys.add(compound_key)
+
+        if len(cols) == 1:
+            agg_series[compound_key] = prism_matrix[cols[0]]
+        else:
+            agg_series[compound_key] = prism_matrix[cols].median(axis=1, skipna=True)
+
         record: dict[str, object] = {
-            "compound_key": key,
+            "compound_key": compound_key,
             "broad_id": broad_id,
             "drug_name": drug_name,
             "drug_name_norm": normalize_drug_name(drug_name),
@@ -534,6 +638,127 @@ def aggregate_prism_compounds(
         "n_prism_duplicates_collapsed": n_features_before - len(agg_series),
     }
     return agg_matrix, agg_meta, stats
+
+
+def _clean_text(val: object) -> str:
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return ""
+    text = str(val).strip()
+    return "" if text.lower() in {"nan", "none"} else text
+
+
+def enrich_prism_meta_with_repurposing_hub(
+    agg_meta: pd.DataFrame,
+    hub_drugs_df: pd.DataFrame | None = None,
+    hub_samples_df: pd.DataFrame | None = None,
+) -> tuple[pd.DataFrame, dict[str, int]]:
+    """Backfill missing PRISM metadata fields from Broad Drug Repurposing Hub tables.
+
+    Never overwrites existing non-empty values. Exact ID/normalized-name matching only.
+    """
+    out = agg_meta.copy()
+    for col in ("clinical_phase_raw", "indication", "moa", "target", "inchikey", "smiles", "pubchem_cid"):
+        if col not in out.columns:
+            out[col] = ""
+        out[col] = out[col].map(_clean_text)
+
+    samples_by_broad: dict[str, dict[str, str]] = {}
+    samples_by_core: dict[str, dict[str, str]] = {}
+    samples_by_name: dict[str, dict[str, str]] = {}
+    if hub_samples_df is not None and not hub_samples_df.empty:
+        s_df = hub_samples_df.copy()
+        s_df.columns = [str(c).strip().lower() for c in s_df.columns]
+        for _, row in s_df.iterrows():
+            bid = _clean_text(row.get("broad_id")).replace("BRD:", "", 1)
+            core = extract_broad_core_id(bid)
+            iname = _clean_text(row.get("pert_iname"))
+            rec = {
+                "pert_iname": iname,
+                "inchikey": _clean_text(row.get("inchikey")),
+                "smiles": _clean_text(row.get("smiles")),
+                "pubchem_cid": _clean_text(row.get("pubchem_cid")),
+            }
+            if bid and bid not in samples_by_broad:
+                samples_by_broad[bid] = rec
+            if core and core not in samples_by_core:
+                samples_by_core[core] = rec
+            norm = normalize_drug_name(iname)
+            if norm and norm not in samples_by_name:
+                samples_by_name[norm] = rec
+
+    drugs_by_name: dict[str, dict[str, str]] = {}
+    if hub_drugs_df is not None and not hub_drugs_df.empty:
+        d_df = hub_drugs_df.copy()
+        d_df.columns = [str(c).strip().lower() for c in d_df.columns]
+        for _, row in d_df.iterrows():
+            iname = _clean_text(row.get("pert_iname"))
+            norm = normalize_drug_name(iname)
+            if not norm or norm in drugs_by_name:
+                continue
+            ind = _clean_text(row.get("indication"))
+            area = _clean_text(row.get("disease_area"))
+            drugs_by_name[norm] = {
+                "clinical_phase": _clean_text(row.get("clinical_phase")),
+                "indication": ind if ind else area,
+                "moa": _clean_text(row.get("moa")),
+                "target": _clean_text(row.get("target")),
+            }
+
+    n_sample_hits = 0
+    n_drug_hits = 0
+    n_phase_filled = 0
+    n_inchikey_filled = 0
+
+    for idx in out.index:
+        bid = _clean_text(out.at[idx, "broad_id"])
+        if bid.startswith("BRD:"):
+            bid = bid[4:]
+        name_norm = _clean_text(out.at[idx, "drug_name_norm"]) or normalize_drug_name(
+            _clean_text(out.at[idx, "drug_name"])
+        )
+
+        # 1. Sample table lookup (exact broad_id -> 13-char core ID -> normalized name)
+        core = extract_broad_core_id(bid)
+        sample_hit = samples_by_broad.get(bid) if bid else None
+        if sample_hit is None and core:
+            sample_hit = samples_by_core.get(core)
+        if sample_hit is None and name_norm:
+            sample_hit = samples_by_name.get(name_norm)
+        sample_name_norm = ""
+        if sample_hit is not None:
+            n_sample_hits += 1
+            sample_name_norm = normalize_drug_name(sample_hit["pert_iname"])
+            if not out.at[idx, "inchikey"] and sample_hit["inchikey"]:
+                out.at[idx, "inchikey"] = sample_hit["inchikey"]
+                n_inchikey_filled += 1
+            if not out.at[idx, "smiles"] and sample_hit["smiles"]:
+                out.at[idx, "smiles"] = sample_hit["smiles"]
+            if not out.at[idx, "pubchem_cid"] and sample_hit["pubchem_cid"]:
+                out.at[idx, "pubchem_cid"] = sample_hit["pubchem_cid"]
+
+        # 2. Drug table lookup (drug_name_norm -> sample pert_iname_norm)
+        drug_hit = drugs_by_name.get(name_norm) if name_norm else None
+        if drug_hit is None and sample_name_norm:
+            drug_hit = drugs_by_name.get(sample_name_norm)
+        if drug_hit is not None:
+            n_drug_hits += 1
+            if not out.at[idx, "clinical_phase_raw"] and drug_hit["clinical_phase"]:
+                out.at[idx, "clinical_phase_raw"] = drug_hit["clinical_phase"]
+                n_phase_filled += 1
+            if not out.at[idx, "indication"] and drug_hit["indication"]:
+                out.at[idx, "indication"] = drug_hit["indication"]
+            if not out.at[idx, "moa"] and drug_hit["moa"]:
+                out.at[idx, "moa"] = drug_hit["moa"]
+            if not out.at[idx, "target"] and drug_hit["target"]:
+                out.at[idx, "target"] = drug_hit["target"]
+
+    stats = {
+        "n_hub_sample_hits": n_sample_hits,
+        "n_hub_drug_hits": n_drug_hits,
+        "n_hub_phase_filled": n_phase_filled,
+        "n_hub_inchikey_filled": n_inchikey_filled,
+    }
+    return out, stats
 
 
 def run_preprocess(config: PipelineConfig, base_dir: Path) -> dict[str, object]:
@@ -572,6 +797,41 @@ def run_preprocess(config: PipelineConfig, base_dir: Path) -> dict[str, object]:
         prism_matrix_raw, prism_meta_raw
     )
 
+    # Optionally backfill PRISM 24Q2 metadata using Broad Drug Repurposing Hub tables.
+    hub_drugs_df: pd.DataFrame | None = None
+    hub_samples_df: pd.DataFrame | None = None
+    hub_hashes: dict[str, str] = {}
+    if config.data.files.repurposing_hub_drugs.filename:
+        hd_path = raw_dir / config.data.files.repurposing_hub_drugs.filename
+        if hd_path.exists():
+            hub_drugs_df = pd.read_csv(hd_path, sep="\t", comment="!", low_memory=False)
+            hub_hashes["repurposing_hub_drugs"] = compute_sha256(hd_path)
+    if config.data.files.repurposing_hub_samples.filename:
+        hs_path = raw_dir / config.data.files.repurposing_hub_samples.filename
+        if hs_path.exists():
+            hub_samples_df = pd.read_csv(hs_path, sep="\t", comment="!", low_memory=False)
+            hub_hashes["repurposing_hub_samples"] = compute_sha256(hs_path)
+
+    hub_stats = {
+        "n_hub_sample_hits": 0,
+        "n_hub_drug_hits": 0,
+        "n_hub_phase_filled": 0,
+        "n_hub_inchikey_filled": 0,
+    }
+    if hub_drugs_df is not None or hub_samples_df is not None:
+        prism_agg_meta, hub_stats = enrich_prism_meta_with_repurposing_hub(
+            prism_agg_meta,
+            hub_drugs_df=hub_drugs_df,
+            hub_samples_df=hub_samples_df,
+        )
+        logger.info(
+            "Repurposing Hub backfill: sample_hits=%d, drug_hits=%d, phase_filled=%d, inchikey_filled=%d",
+            hub_stats["n_hub_sample_hits"],
+            hub_stats["n_hub_drug_hits"],
+            hub_stats["n_hub_phase_filled"],
+            hub_stats["n_hub_inchikey_filled"],
+        )
+
     # Save processed artifacts as CSV/JSON (no extra binary dependencies).
     crispr_matrix.to_csv(proc_dir / "crispr_matrix.csv")
     prism_agg_matrix.to_csv(proc_dir / "prism_matrix.csv")
@@ -586,12 +846,14 @@ def run_preprocess(config: PipelineConfig, base_dir: Path) -> dict[str, object]:
         ("prism_meta", prism_meta_path),
     ]:
         input_hashes[key] = compute_sha256(p)
+    input_hashes.update(hub_hashes)
 
     summary = {
         "cohorts": cohorts,
         "common_essentials_count": len(common_essentials),
         "common_essentials": common_essentials,
         "prism_aggregation": prism_agg_stats,
+        "repurposing_hub_backfill": hub_stats,
         "input_hashes": input_hashes,
     }
     (proc_dir / "preprocess_summary.json").write_text(

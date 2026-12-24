@@ -100,3 +100,26 @@ def test_zero_hits_and_constant_different_means() -> None:
     assert sep_row["p_value"] == 0.0
     assert sep_row["fdr"] == 0.0
     assert np.isinf(sep_row["t_stat"]) and sep_row["t_stat"] < 0
+
+
+def test_negative_direction_ranked_above_strong_positive_genes() -> None:
+    rng = np.random.default_rng(99)
+    s_ids = [f"S{i}" for i in range(8)]
+    c_ids = [f"C{i}" for i in range(25)]
+    n = len(s_ids) + len(c_ids)
+    is_s = np.array([True] * 8 + [False] * 25)
+    mat = pd.DataFrame(
+        {
+            # Very strong positive gene (non-essential in sarcoma, essential in control)
+            "KLF5 (688)": np.where(is_s, rng.normal(0.0, 0.02, n), rng.normal(-0.8, 0.02, n)),
+            # Negative gene (sarcoma-vulnerable, not meeting sarcoma_mean < -0.5)
+            "GLRX3 (10539)": np.where(is_s, rng.normal(-0.42, 0.05, n), rng.normal(-0.15, 0.05, n)),
+        },
+        index=s_ids + c_ids,
+    )
+    cfg = build_test_config()
+    df, _ = analyze_targets_for_subtype(mat, s_ids, c_ids, set(), cfg)
+    assert df.iloc[0]["gene_symbol"] == "GLRX3"
+    assert df.iloc[0]["mean_diff"] < 0.0
+    assert df.iloc[1]["gene_symbol"] == "KLF5"
+    assert df.iloc[1]["mean_diff"] > 0.0

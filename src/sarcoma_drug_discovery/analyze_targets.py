@@ -257,11 +257,17 @@ def analyze_targets_for_subtype(
         & (stats_df["n_dependent"] >= c_cfg.min_dependent_lines)
     )
 
-    # Deterministic sort: priority first, then FDR asc, mean_diff asc, gene_symbol asc.
-    stats_df = stats_df.sort_values(
-        by=["is_priority_target", "fdr", "mean_diff", "gene_symbol"],
-        ascending=[False, True, True, True],
-    ).reset_index(drop=True)
+    # Deterministic sort: priority first, then sarcoma-vulnerable (mean_diff < 0),
+    # then FDR asc, mean_diff asc, gene_symbol asc.
+    stats_df["_is_sarcoma_vuln"] = stats_df["mean_diff"] < 0.0
+    stats_df = (
+        stats_df.sort_values(
+            by=["is_priority_target", "_is_sarcoma_vuln", "fdr", "mean_diff", "gene_symbol"],
+            ascending=[False, False, True, True, True],
+        )
+        .drop(columns=["_is_sarcoma_vuln"])
+        .reset_index(drop=True)
+    )
 
     ordered_cols = [
         "gene_symbol",
@@ -330,4 +336,8 @@ def run_analyze_targets(config: PipelineConfig, base_dir: Path) -> dict[str, dic
             meta["n_priority_targets"],
             out_path.name,
         )
+    (proc_dir / "target_audit.json").write_text(
+        json.dumps(audit, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
     return audit

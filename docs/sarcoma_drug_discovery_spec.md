@@ -191,7 +191,8 @@ ChEMBL API は日本の PMDA 承認ステータスを直接保持しないため
 - `Model.csv`: 細胞株メタデータ（`ModelID`, `PatientID`, `OncotreeLineage`, `OncotreePrimaryDisease`, `OncotreeSubtype`, `GrowthPattern` 等）
 - `CRISPRGeneEffect.csv`: 全遺伝子 CRISPR ノックアウト効果（Chronos スコア）
 - `CRISPRInferredCommonEssentials.csv`: 共通必須遺伝子リスト（汎細胞毒性除外用）
-- PRISM Primary screen データ行列（log2 fold-change）および化合物メタデータ（`broad_id`, 薬剤名, `clinical_phase`, `moa`, `target`, `indication`, および存在すれば `InChIKey` / `SMILES` / `PubChem CID`）
+- PRISM Primary screen データ行列（log2 fold-change）および化合物メタデータ（`broad_id`/`IDs`, 薬剤名/`Drug.Name`, `moa`/`MOA`, `target`/`repurposing_target`）
+- （任意）Broad Drug Repurposing Hub 補助テーブル（`repurposing_drugs_*.txt`, `repurposing_samples_*.txt`）：PRISM 24Q2 に含まれない `clinical_phase` / `indication` / `InChIKey` / `smiles` を補完する
 - （任意）PRISM Secondary screen（用量反応 AUC / IC50）
 
 要件:
@@ -213,7 +214,8 @@ ChEMBL API は日本の PMDA 承認ステータスを直接保持しないため
 4. **モダリティ別のサンプル数フィルタ**:
    - CRISPR と PRISM で測定カバレッジが異なるため、`n >= cohort.min_samples_sarcoma`（デフォルト `n >= 5`）の判定は **モダリティごとに独立** して行う。
 5. **PRISM 重複化合物の集約**:
-   - 同一化合物（`broad_id` または塩除去・小文字正規化した薬剤名）が複数バッチ・複数スクリーン・複数濃度で重複出現する場合、多重検定の分母膨張と Top 20 重複を防ぐため、細胞株ごとの中央値（または明示された代表濃度/バッチルール）で **1 化合物 1 エントリ** に集約し、集約前後の件数をログに残す。
+   - 同一化合物（正規化薬剤名、または 13 文字 `broad_id` コア ID）が複数バッチ・複数スクリーン・複数濃度・塩違いで重複出現する場合、多重検定の分母膨張と Top 20 重複を防ぐため、細胞株ごとの中央値で **1 化合物 1 エントリ** に集約し、集約前後の件数をログに残す。
+   - Broad Repurposing Hub 補助ファイル配置時は、`broad_id` 完全一致 → 13 文字コア ID → 正規化一般名で `clinical_phase` / `indication` / `InChIKey` / `smiles` の欠損値を補完する（既存非空値は上書きしない）。
 6. **欠損値処理（Pairwise Complete）**:
    - 欠損値（`NaN`）は補完せず、特徴量（遺伝子/薬剤）ごとの有効サンプル数（pairwise complete）を算出し、`n_sarcoma < min_samples_sarcoma` または `n_control < min_samples_control` の特徴量は **検定および FDR 計算前** に除外する。
 7. 処理済みデータおよびコホートサマリー（各モダリティのサブタイプ別株数・除外件数）を `data/processed/` に保存する。
@@ -263,11 +265,13 @@ PRISM 薬剤感受性データに対し Step 3 と同一の統計手法・符号
    - **最新承認薬の昇格ルール**: PRISM メタデータが `Phase 2` / `Phase 3` のままでも、API またはローカル参照で `fda_approved == True` または `pmda_approved == True` が確認され、かつ `not is_withdrawn` であれば **`is_approved = True` へ昇格** させる（元の `clinical_phase_raw` と昇格根拠 `approval_source` を必ず保持）。
    - **非全身性・外用薬警告**: 投与経路・適応症・作用機序に `non_systemic_keywords`（`topical`, `ophthalmic`, `antiseptic` 等）が含まれる場合は **`is_topical_or_non_systemic = True`** を付与する。
    - **キャッシュ・オフライン耐性**: ローカルキャッシュ（`data/cache/drug_approval_cache.json` 等）に **`fetched_at`**（ISO 8601）と照合ソースを保存し、`cache_ttl_days` 内の再利用とレート制限スリープを実装する。オフライン・API タイムアウト・HTTP エラー時は **`clinical_phase` 正規化結果＋ローカル参照 CSV のみ** で安全にフォールバックし、パイプラインを停止させない。
-   - **臨床転用区分（`clinical_repurposing_status`：主要 3 区分＋その他／未承認）** を付与する：
+   - **臨床転用区分（`clinical_repurposing_status`）と三値ステータス**:
+     - `fda_status` / `pmda_status` は `"approved"` / `"not_approved"` / `"unchecked"` の三値で管理し、レポートでは `○` / `×` / `未照合` を明確に区別する。
      - `known_sarcoma_standard`: 既知の肉腫承認薬（`is_sarcoma_approved` または `positive_controls.known_sarcoma_drugs` 一致）
      - `jp_approved_offlabel`: 日本国内承認済み・肉腫適応外（**特定臨床研究の直接候補**）
-     - `fda_approved_jp_unapproved`: FDA 承認済み・日本未承認（**ドラッグ・ロス／医師主導治験候補**）
-     - `approved_other_or_unknown`: 上記以外の承認薬（PMDA 照合未確認等）
+     - `fda_approved_jp_unapproved`: FDA 承認済み・日本未承認確認済み（**ドラッグ・ロス／医師主導治験候補**）
+     - `fda_approved_jp_unchecked`: FDA 承認済み・PMDA 未照合（`pmda_approved.csv` 未配置等）
+     - `approved_other_or_unknown`: 上記以外の承認薬（FDA/PMDA 照合未確認等）
      - `not_approved`: 未承認（Phase 1〜3 / Preclinical）
 
 4. **臨床転用優先度（Tier 分類）と決定的ソート順**:

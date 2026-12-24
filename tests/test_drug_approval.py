@@ -201,3 +201,86 @@ def test_offline_api_fallback_does_not_raise(tmp_path: Path) -> None:
     assert bool(row["is_approved"]) is True
     assert row["clinical_repurposing_status"] == "known_sarcoma_standard"
     assert row["approval_source"] == "clinical_phase"
+    assert row["fda_status"] == "unchecked"
+    assert row["pmda_status"] == "unchecked"
+
+
+def test_tristate_status_and_chembl_topical_or_diagnostic_flags(tmp_path: Path) -> None:
+    df = pd.DataFrame(
+        [
+            {
+                "drug_name": "tracer_pet",
+                "drug_name_norm": "tracer_pet",
+                "inchikey": "IK-TRACER",
+                "smiles": "",
+                "clinical_phase_raw": "",
+                "indication": "",
+                "moa": "",
+                "route": "",
+                "fdr": 0.01,
+                "p_value": 0.001,
+                "mean_diff": -0.8,
+            },
+            {
+                "drug_name": "cream_only",
+                "drug_name_norm": "cream_only",
+                "inchikey": "IK-CREAM",
+                "smiles": "",
+                "clinical_phase_raw": "Launched",
+                "indication": "skin",
+                "moa": "inhibitor",
+                "route": "",
+                "fdr": 0.01,
+                "p_value": 0.001,
+                "mean_diff": -0.9,
+            },
+        ]
+    )
+
+    def _handler(url: str, params):
+        ik = (params or {}).get("molecule_structures__standard_inchi_key__exact")
+        if ik == "IK-TRACER":
+            return _FakeResponse(
+                {
+                    "molecules": [
+                        {
+                            "molecule_chembl_id": "CHEMBL-TR",
+                            "max_phase": 4.0,
+                            "withdrawn_flag": False,
+                            "therapeutic_flag": False,
+                            "topical": False,
+                            "oral": False,
+                            "parenteral": True,
+                        }
+                    ]
+                }
+            )
+        if ik == "IK-CREAM":
+            return _FakeResponse(
+                {
+                    "molecules": [
+                        {
+                            "molecule_chembl_id": "CHEMBL-CR",
+                            "max_phase": 4.0,
+                            "withdrawn_flag": False,
+                            "therapeutic_flag": True,
+                            "topical": True,
+                            "oral": False,
+                            "parenteral": False,
+                        }
+                    ]
+                }
+            )
+        return _FakeResponse({"molecules": []})
+
+    cfg = build_test_config(enable_chembl_api=True, enable_kegg_api=False)
+    out, _ = enrich_drug_approval(df, cfg, tmp_path, session=_MockSession(_handler))
+
+    tracer = out[out["drug_name"] == "tracer_pet"].iloc[0]
+    assert bool(tracer["is_topical_or_non_systemic"]) is True
+    assert tracer["fda_status"] == "approved"
+    assert tracer["pmda_status"] == "unchecked"
+    assert tracer["clinical_repurposing_status"] == "fda_approved_jp_unchecked"
+
+    cream = out[out["drug_name"] == "cream_only"].iloc[0]
+    assert bool(cream["is_topical_or_non_systemic"]) is True
