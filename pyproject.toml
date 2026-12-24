@@ -27,6 +27,7 @@ dev = [
 
 [project.scripts]
 sarcoma-pipeline = "sarcoma_drug_discovery.cli:main"
+sarcoma-build-pmda-ref = "sarcoma_drug_discovery.build_pmda_reference:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/sarcoma_drug_discovery"]

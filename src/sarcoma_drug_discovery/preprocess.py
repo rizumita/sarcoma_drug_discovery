@@ -58,6 +58,25 @@ _SALT_SUFFIXES = (
     "gluconate",
     "malate",
     "salicylate",
+    "tosilate",
+    "mesilate",
+    "besilate",
+    "esilate",
+    "esylate",
+    "olamine",
+    "choline",
+    "calcium",
+    "magnesium",
+    "zinc",
+    "meglumine",
+    "tromethamine",
+    "dipropionate",
+    "propionate",
+    "valerate",
+    "butyrate",
+    "furoate",
+    "acetonide",
+    "pivalate",
 )
 
 _SALT_PATTERN = re.compile(
@@ -123,6 +142,14 @@ def normalize_drug_name(name: str | None) -> str:
             break
         cleaned = updated
     return cleaned
+
+
+def canonicalize_match_name(name: str | None) -> str:
+    """Normalize drug name for cross-database matching (hyphens/underscores -> spaces)."""
+    norm = normalize_drug_name(name)
+    if not norm:
+        return ""
+    return " ".join(re.sub(r"[-_]+", " ", norm).split())
 
 
 def parse_gene_column(col: str) -> tuple[str, str | None]:
@@ -578,6 +605,7 @@ def aggregate_prism_compounds(
             smiles = _first_non_empty(_get_col(m_indices, "smiles"))
             pubchem_cid = _first_non_empty(_get_col(m_indices, "pubchem_cid"))
             route = _first_non_empty(_get_col(m_indices, "route"))
+            synonyms = _merge_delimited_unique(_get_col(m_indices, "synonyms"))
         else:
             raw_col = gkey.split(":", 1)[1] if ":" in gkey else gkey
             drug_name = raw_col
@@ -590,6 +618,7 @@ def aggregate_prism_compounds(
             smiles = ""
             pubchem_cid = ""
             route = ""
+            synonyms = ""
 
         # Representative compound_key: lexicographically smallest broad_id if present, else fallback.
         if broad_id:
@@ -621,6 +650,7 @@ def aggregate_prism_compounds(
             "smiles": smiles,
             "pubchem_cid": pubchem_cid,
             "route": route,
+            "synonyms": synonyms,
             "n_aggregated_entries": len(cols),
         }
         # Keep mypy/readers aware of optional_cols contract.

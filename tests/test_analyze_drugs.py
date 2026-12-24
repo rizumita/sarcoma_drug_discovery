@@ -70,7 +70,8 @@ def test_tier_classification_and_deterministic_sort() -> None:
     assert tier_map["d_t1"] == "Tier 1"
     assert tier_map["d_t2a_pmda"] == "Tier 2a"
     assert tier_map["d_t2a_onc"] == "Tier 2a"
-    assert tier_map["d_t2a_topical"] == "Tier 2a"
+    # Non-systemic / topical drugs never escalate to Tier 1 / Tier 2a -> Tier 2b bottom.
+    assert tier_map["d_t2a_topical"] == "Tier 2b"
     assert tier_map["d_t2b"] == "Tier 2b"
     assert tier_map["d_agon_t2b"] == "Tier 2b"
     assert tier_map["d_t3"] == "Tier 3"
@@ -87,9 +88,9 @@ def test_tier_classification_and_deterministic_sort() -> None:
         "d_t1",
         "d_t2a_pmda",
         "d_t2a_onc",
-        "d_t2a_topical",
         "d_agon_t2b",
         "d_t2b",
+        "d_t2a_topical",
         "d_t3",
         "d_t4",
     ]

@@ -23,7 +23,11 @@ uv sync
 - `Repurposing_Public_24Q2_Extended_Primary_Data_Matrix.csv`
 - `Repurposing_Public_24Q2_Extended_Primary_Compound_List.csv`
 
-（任意）日本国内（PMDA）の承認情報を正確に照合するため、`data/reference/pmda_approved.csv` を配置できます。
+（任意）日本国内（PMDA）の承認情報を正確に照合するため、`data/reference/pmda_approved.csv` を配置できます。学術利用（非商用）環境では、KEGG DRUG REST API から再現可能に自動生成できます（`REMARK` の `Product: ...<JP...>` タグで厳密判定）：
+
+```bash
+uv run sarcoma-build-pmda-ref --config config.yaml
+```
 
 | カラム名 | 必須 | 説明 |
 | :--- | :---: | :--- |

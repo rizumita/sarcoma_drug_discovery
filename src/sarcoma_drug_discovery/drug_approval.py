@@ -13,7 +13,7 @@ import pandas as pd
 import requests
 
 from sarcoma_drug_discovery.config import ApprovalConfig, PipelineConfig
-from sarcoma_drug_discovery.preprocess import normalize_drug_name
+from sarcoma_drug_discovery.preprocess import canonicalize_match_name, normalize_drug_name
 
 logger = logging.getLogger(__name__)
 
@@ -192,9 +192,13 @@ def load_local_reference(path: Path | None) -> tuple[dict[str, dict[str, Any]], 
         ik = str(row.get("inchikey", "") or "").strip().upper()
         if ik and ik != "NAN":
             by_inchikey[ik] = rec
-        name_norm = normalize_drug_name(str(row.get("drug_name", "") or ""))
+        raw_name = str(row.get("drug_name", "") or "")
+        name_norm = normalize_drug_name(raw_name)
         if name_norm:
             by_name[name_norm] = rec
+        name_canon = canonicalize_match_name(raw_name)
+        if name_canon and name_canon not in by_name:
+            by_name[name_canon] = rec
     return by_inchikey, by_name
 
 
@@ -394,7 +398,6 @@ def enrich_drug_approval(
 
     a_cfg: ApprovalConfig = config.approval
     ref_path = (base_dir / a_cfg.reference_csv) if a_cfg.reference_csv else None
-    ref_loaded = bool(ref_path is not None and ref_path.exists())
     ref_by_ik, ref_by_name = load_local_reference(ref_path)
 
     cache_path = base_dir / a_cfg.cache_path
@@ -444,17 +447,22 @@ def enrich_drug_approval(
             fda_approved = False
             pmda_approved = False
             fda_status = "unchecked"
-            pmda_status = "not_approved" if ref_loaded else "unchecked"
+            # Missing rows in pmda_approved.csv stay "unchecked" rather than assuming not_approved.
+            pmda_status = "unchecked"
             is_oncology_ref = False
             is_sarcoma_ref = False
             approved_indications = indication
             chembl_non_systemic = False
             chembl_indication_class = ""
 
-            # 1. Local PMDA reference (always checked first, exact key match).
+            # 1. Local PMDA reference (always checked first: InChIKey -> norm name -> canon name).
             ref_hit = ref_by_ik.get(inchikey) if inchikey else None
             if ref_hit is None and drug_name_norm:
                 ref_hit = ref_by_name.get(drug_name_norm)
+            if ref_hit is None and drug_name:
+                canon_name = canonicalize_match_name(drug_name)
+                if canon_name:
+                    ref_hit = ref_by_name.get(canon_name)
             if ref_hit is not None:
                 sources.append("local_reference")
                 pmda_approved = bool(ref_hit["pmda_approved"])
@@ -550,7 +558,7 @@ def enrich_drug_approval(
                         if kegg_info.get("pmda_approved"):
                             pmda_approved = True
                             pmda_status = "approved"
-                    elif not ref_loaded and pmda_status == "unchecked":
+                    elif pmda_status == "unchecked":
                         pmda_status = "not_approved"
 
             # Promote Phase 2/3 -> Approved if FDA/PMDA verified & not withdrawn.

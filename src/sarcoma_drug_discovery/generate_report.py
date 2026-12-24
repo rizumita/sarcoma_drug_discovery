@@ -21,6 +21,7 @@ import seaborn as sns
 
 from sarcoma_drug_discovery.analyze_drugs import FDR_FLOOR
 from sarcoma_drug_discovery.config import PipelineConfig
+from sarcoma_drug_discovery.fetch_data import compute_sha256
 from sarcoma_drug_discovery.preprocess import normalize_drug_name
 
 logger = logging.getLogger(__name__)
@@ -306,11 +307,16 @@ def _format_approval_cell(row: pd.Series, status_col: str, bool_col: str) -> str
     return "○" if bool(row.get(bool_col, False)) else "未照合"
 
 
-def _format_indication(val: object) -> str:
+def _format_indication(val: object, *, max_items: int = 3) -> str:
     text = "" if val is None or (isinstance(val, float) and np.isnan(val)) else str(val).strip()
     if not text or text.lower() == "nan":
         return ""
-    return _md_escape(text.replace("|", ", "))
+    normalized = text.replace("|", ", ")
+    parts = [p.strip() for p in normalized.split(",") if p.strip()]
+    if len(parts) > max_items:
+        shown = ", ".join(parts[:max_items])
+        return _md_escape(f"{shown} 他{len(parts) - max_items}件")
+    return _md_escape(", ".join(parts))
 
 
 def _build_drug_table(df: pd.DataFrame) -> str:
@@ -746,6 +752,40 @@ def run_generate_report(
             )
         sub_idx += 1
 
+    input_hashes = dict(summary.get("input_hashes", {}))
+    pmda_ref_info: dict[str, Any] = {"present": False}
+    if config.approval.reference_csv:
+        ref_path = base_dir / config.approval.reference_csv
+        if ref_path.exists():
+            ref_sha = compute_sha256(ref_path)
+            input_hashes["pmda_reference_csv"] = ref_sha
+            pmda_ref_info = {
+                "present": True,
+                "path": config.approval.reference_csv,
+                "sha256": ref_sha,
+            }
+            ref_meta_path = ref_path.parent / "pmda_reference_metadata.json"
+            if ref_meta_path.exists():
+                pmda_ref_info["metadata"] = json.loads(
+                    ref_meta_path.read_text(encoding="utf-8")
+                )
+
+    if pmda_ref_info["present"]:
+        rm = pmda_ref_info.get("metadata", {})
+        pmda_section_lines = [
+            f"- **PMDA 参照テーブル**: `{pmda_ref_info['path']}`（SHA-256: `{pmda_ref_info['sha256'][:16]}...`）",
+        ]
+        if rm:
+            pmda_section_lines.append(
+                f"  - 出典: {rm.get('source', 'local CSV')} / 生成日: `{rm.get('generated_at', 'unknown')}` / "
+                f"件数: {rm.get('output_rows', '?')} 件（うち PMDA 承認 {rm.get('pmda_approved_count', '?')} 件）"
+            )
+        pmda_section_lines.append(
+            "  - 注: 国内の最新承認状況・保険適用条件は、臨床研究計画時に PMDA 添付文書で最終確認が必要です。"
+        )
+    else:
+        pmda_section_lines = ["- **PMDA 参照テーブル**: 未配置（`PMDA = 未照合`）"]
+
     report_lines.extend(
         [
             "",
@@ -762,7 +802,8 @@ def run_generate_report(
             f"- **DepMap**: {config.data.depmap_release}（Tsherniak et al., *Cell* 2017; Meyers et al., *Nature Genetics* 2017; Dempster et al., *Genome Biology* 2021）",
             f"- **PRISM Repurposing**: {config.data.prism_release}（Corsello et al., *Nature Cancer* 2020）",
             f"- **ChEMBL API**: 有効=`{config.approval.enable_chembl_api}`（照合実行日: `{now_iso}`）",
-            f"- **KEGG DRUG API**: 有効=`{config.approval.enable_kegg_api}`（学術利用・非商用限定ライセンス）",
+            f"- **KEGG DRUG API（実行時照合）**: 有効=`{config.approval.enable_kegg_api}`（学術利用・非商用限定ライセンス）",
+            *pmda_section_lines,
             "",
         ]
     )
@@ -775,7 +816,8 @@ def run_generate_report(
     run_metadata: dict[str, Any] = {
         "generated_at": now_iso,
         "config_snapshot": config.model_dump(mode="json"),
-        "input_hashes": summary.get("input_hashes", {}),
+        "input_hashes": input_hashes,
+        "pmda_reference": pmda_ref_info,
         "exclusion_summary": {
             "excluded_non_cancer_or_type": cohorts.get("excluded_non_cancer_or_type", 0),
             "common_essentials_count": summary.get("common_essentials_count", 0),

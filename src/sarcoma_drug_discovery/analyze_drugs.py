@@ -153,12 +153,17 @@ def assign_tiers_and_rank(df: pd.DataFrame, config: PipelineConfig) -> pd.DataFr
         & is_approved
     )
 
+    is_topical = out["is_topical_or_non_systemic"].astype(bool)
+
     tiers: list[str] = []
     for i in range(len(out)):
         if not bool(out["is_significant_hit"].iloc[i]):
             tiers.append("Unranked")
         elif bool(is_approved.iloc[i]):
-            if bool(target_match.iloc[i]) and bool(moa_compat.iloc[i]):
+            if bool(is_topical.iloc[i]):
+                # Non-systemic / topical / diagnostic drugs never escalate to Tier 1 or Tier 2a.
+                tiers.append("Tier 2b")
+            elif bool(target_match.iloc[i]) and bool(moa_compat.iloc[i]):
                 tiers.append("Tier 1")
             elif bool(pmda_approved.iloc[i]) or bool(is_oncology.iloc[i]):
                 tiers.append("Tier 2a")

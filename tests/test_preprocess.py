@@ -42,6 +42,11 @@ def test_normalize_drug_name_strips_salts() -> None:
     assert normalize_drug_name("Doxorubicin Hydrochloride") == "doxorubicin"
     assert normalize_drug_name("Imatinib mesylate") == "imatinib"
     assert normalize_drug_name("Drug-X HCl monohydrate") == "drug-x"
+    assert normalize_drug_name("Talazoparib tosilate") == "talazoparib"
+    assert normalize_drug_name("Niraparib tosilate hydrate") == "niraparib"
+    assert normalize_drug_name("Eribulin mesilate") == "eribulin"
+    assert normalize_drug_name("Eltrombopag olamine") == "eltrombopag"
+    assert normalize_drug_name("Pitavastatin calcium") == "pitavastatin"
     assert normalize_drug_name(None) == ""
 
 

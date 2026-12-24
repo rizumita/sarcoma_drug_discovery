@@ -284,3 +284,65 @@ def test_tristate_status_and_chembl_topical_or_diagnostic_flags(tmp_path: Path) 
 
     cream = out[out["drug_name"] == "cream_only"].iloc[0]
     assert bool(cream["is_topical_or_non_systemic"]) is True
+
+
+def test_missing_row_in_pmda_reference_stays_unchecked(tmp_path: Path) -> None:
+    ref_dir = tmp_path / "data" / "reference"
+    ref_dir.mkdir(parents=True)
+    pd.DataFrame(
+        [
+            {
+                "drug_name": "known-drug",
+                "inchikey": "IK-KNOWN",
+                "pmda_approved": True,
+                "approved_indications": "Ovarian cancer",
+                "is_oncology": True,
+                "is_sarcoma_approved": False,
+                "route": "",
+            }
+        ]
+    ).to_csv(ref_dir / "pmda_approved.csv", index=False)
+
+    df = pd.DataFrame(
+        [
+            # Hyphen/space normalized match against "known-drug" -> MUST hit!
+            {
+                "drug_name": "known drug",
+                "drug_name_norm": "known drug",
+                "inchikey": "",
+                "smiles": "",
+                "clinical_phase_raw": "Launched",
+                "indication": "",
+                "moa": "inhibitor",
+                "route": "",
+                "fdr": 0.01,
+                "p_value": 0.001,
+                "mean_diff": -1.0,
+            },
+            # Missing from pmda_approved.csv -> MUST stay "unchecked", NOT "not_approved"
+            {
+                "drug_name": "unlisteddrug",
+                "drug_name_norm": "unlisteddrug",
+                "inchikey": "IK-UNLISTED",
+                "smiles": "",
+                "clinical_phase_raw": "Launched",
+                "indication": "",
+                "moa": "inhibitor",
+                "route": "",
+                "fdr": 0.01,
+                "p_value": 0.001,
+                "mean_diff": -1.0,
+            },
+        ]
+    )
+
+    cfg = build_test_config(enable_chembl_api=False, enable_kegg_api=False)
+    out, _ = enrich_drug_approval(df, cfg, tmp_path)
+
+    known = out[out["drug_name"] == "known drug"].iloc[0]
+    assert known["pmda_status"] == "approved"
+    assert bool(known["pmda_approved"]) is True
+
+    unlisted = out[out["drug_name"] == "unlisteddrug"].iloc[0]
+    assert unlisted["pmda_status"] == "unchecked"
+    assert bool(unlisted["pmda_approved"]) is False
