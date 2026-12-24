@@ -59,7 +59,7 @@ uv run sarcoma-pipeline --config config.yaml --steps preprocess targets drugs re
 uv run sarcoma-pipeline --config config.yaml --steps fetch --force-fetch
 ```
 
-利用可能な `--steps`: `fetch`, `preprocess`, `targets`, `drugs`, `secondary`, `biomarkers`, `pk`, `confounders`, `fusions`, `pathways`, `report`
+利用可能な `--steps`: `fetch`, `preprocess`, `targets`, `drugs`, `secondary`, `biomarkers`, `pk`, `confounders`, `fusions`, `pathways`, `dossiers`, `report`
 
 （任意）臨床到達濃度（`unbound Cmax`）参照テーブルは Liston & Davis (*Clin Cancer Res* 2017, `PMC5511563`) + FDA 添付文書補完から生成できます：
 
@@ -84,6 +84,7 @@ uv run pytest -v
 - `heatmap_targets.png`, `heatmap_drugs.png`, `biomarker_summary.png`, `pk_feasibility_scatter.png`, `fusion_rms_stratification.png`, `pathway_selenocysteine_heatmap.png`
 - `fusion_cell_line_catalog.csv`, `fusion_rms_crispr_comparison.csv`, `fusion_rms_prism_comparison.csv`: 融合遺伝子カタログ・FP-RMS vs FN-RMS 層別化比較（`fusions` 実行時）
 - `pathway_enrichment_crispr.csv`, `pathway_selenocysteine_genes.csv`, `pathway_redox_drugs.csv`, `pathway_seleno_drug_correlations.csv`: キュレーション済み経路エンリッチメント・セレノシステイン/GPX4/Fe-S 深掘り・レドックス薬剤監査・依存性カップリング（`pathways` 実行時）
+- `dossiers/index.md`, `dossiers/dossier_{slug}.md`, `dossiers/dossier_{slug}.png`: 上位候補の臨床1ページ視覚ドシエ（`dossiers` 実行時）
 - `report.md`: 臨床共有向けサマリーレポート（ポジティブコントロール確認・限界・引用情報含む）
 - `run_metadata.json`: 実行日時、`config.yaml` スナップショット、入力 SHA-256、除外件数、バージョン情報
 

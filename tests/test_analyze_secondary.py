@@ -104,6 +104,47 @@ def test_load_secondary_prefers_mts010_clips_auc_and_censors_both_sides(tmp_path
     assert bool(rl["is_ic50_reached"]) is True
 
 
+def test_load_secondary_censors_inverted_slope_curves(tmp_path: Path) -> None:
+    csv_path = tmp_path / "secondary_inv.csv"
+    pd.DataFrame(
+        [
+            # Inverted upward-sloping curve (slope = -5.089) with spurious sub-nM IC50
+            {
+                "broad_id": "BRD-K11111111-001-01-1",
+                "depmap_id": "ACH-INV",
+                "screen_id": "HTS002",
+                "lower_limit": 0.495,
+                "slope": -5.089,
+                "r2": 0.76,
+                "auc": 0.78,
+                "ic50": 0.000832,
+                "name": "methotrexate",
+                "passed_str_profiling": True,
+            },
+            # Normal decreasing curve (slope = +1.34)
+            {
+                "broad_id": "BRD-K11111111-001-01-1",
+                "depmap_id": "ACH-OK",
+                "screen_id": "HTS002",
+                "lower_limit": 0.07,
+                "slope": 1.34,
+                "r2": 0.84,
+                "auc": 0.66,
+                "ic50": 0.341,
+                "name": "methotrexate",
+                "passed_str_profiling": True,
+            },
+        ]
+    ).to_csv(csv_path, index=False)
+
+    cfg = build_test_config()
+    sec = load_secondary_dose_response(csv_path, cfg).set_index("depmap_id")
+    assert bool(sec.loc["ACH-INV", "is_ic50_reached"]) is False
+    assert np.isclose(sec.loc["ACH-INV", "ic50_censored_uM"], 10.0)
+    assert bool(sec.loc["ACH-OK", "is_ic50_reached"]) is True
+    assert np.isclose(sec.loc["ACH-OK", "ic50_censored_uM"], 0.341)
+
+
 def test_summarize_secondary_r2_filter_fdr_separation_and_no_runtime_warning() -> None:
     rng = np.random.default_rng(11)
     s_ids = [f"S{i}" for i in range(4)]

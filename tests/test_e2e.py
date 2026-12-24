@@ -429,3 +429,24 @@ def test_e2e_with_fusions_and_pathways_updates_outputs_and_report(mock_workspace
     assert "omics_fusion" in meta["input_hashes"]
     assert meta["fusion_audit"]["enabled"] is True
     assert meta["pathway_audit"]["enabled"] is True
+
+
+def test_e2e_with_dossiers_step_generates_cards_and_report_links(mock_workspace) -> None:
+    root, cfg, _ = mock_workspace
+    run_pipeline(cfg, root, steps=("preprocess", "targets", "drugs", "dossiers", "report"))
+
+    audit_path = root / "data" / "processed" / "dossier_audit.json"
+    assert audit_path.exists()
+    audit = json.loads(audit_path.read_text(encoding="utf-8"))
+    assert audit["n_dossiers"] >= 1
+    assert (root / "results" / "dossiers" / "index.md").exists()
+
+    first = audit["dossiers"][0]
+    assert (root / "results" / "dossiers" / first["md_file"]).exists()
+    assert (root / "results" / "dossiers" / first["png_file"]).exists()
+
+    report_text = (root / "results" / "report.md").read_text(encoding="utf-8")
+    assert "臨床1ページ薬剤ドシエ" in report_text
+    assert f"dossiers/{first['md_file']}" in report_text
+    meta = json.loads((root / "results" / "run_metadata.json").read_text(encoding="utf-8"))
+    assert meta["dossier_audit"]["n_dossiers"] == audit["n_dossiers"]

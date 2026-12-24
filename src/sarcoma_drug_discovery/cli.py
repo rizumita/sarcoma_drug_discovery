@@ -17,6 +17,7 @@ from sarcoma_drug_discovery.analyze_secondary import run_analyze_secondary
 from sarcoma_drug_discovery.analyze_targets import run_analyze_targets
 from sarcoma_drug_discovery.config import PipelineConfig, load_config
 from sarcoma_drug_discovery.fetch_data import fetch_all_data
+from sarcoma_drug_discovery.generate_dossiers import run_generate_dossiers
 from sarcoma_drug_discovery.generate_report import run_generate_report
 from sarcoma_drug_discovery.preprocess import run_preprocess
 
@@ -31,6 +32,7 @@ ALL_STEPS = (
     "confounders",
     "fusions",
     "pathways",
+    "dossiers",
     "report",
 )
 
@@ -81,6 +83,8 @@ def run_pipeline(
             outputs["fusions"] = run_analyze_fusions(config, base_dir)
         elif step == "pathways":
             outputs["pathways"] = run_analyze_pathways(config, base_dir)
+        elif step == "dossiers":
+            outputs["dossiers"] = run_generate_dossiers(config, base_dir)
         elif step == "report":
             outputs["report"] = run_generate_report(
                 config,

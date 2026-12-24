@@ -312,3 +312,11 @@ report:
   top_targets_n: 20
   top_phase23_n: 10
   heatmap_top_n: 20
+
+dossiers:
+  enabled: true
+  max_candidates: 10
+  include_drugs: []
+  exclude_non_systemic_pk: true
+  include_biomarker_hits: true
+  include_secondary_fdr_hits: true

@@ -386,6 +386,17 @@ class ReportConfig(BaseModel):
     heatmap_top_n: int = Field(default=20, ge=1)
 
 
+class DossierConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    max_candidates: int = Field(default=10, ge=1, le=30)
+    include_drugs: list[str] = Field(default_factory=list)
+    exclude_non_systemic_pk: bool = True
+    include_biomarker_hits: bool = True
+    include_secondary_fdr_hits: bool = True
+
+
 class PipelineConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -397,6 +408,7 @@ class PipelineConfig(BaseModel):
     positive_controls: PositiveControlsConfig = Field(default_factory=PositiveControlsConfig)
     pk: PkConfig = Field(default_factory=PkConfig)
     report: ReportConfig = Field(default_factory=ReportConfig)
+    dossiers: DossierConfig = Field(default_factory=DossierConfig)
 
 
 def load_config(path: str | Path) -> PipelineConfig:

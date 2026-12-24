@@ -77,7 +77,7 @@ def load_secondary_dose_response(path: Path, config: PipelineConfig) -> pd.DataF
     """Load, QC-filter, clip AUC, left/right-censor IC50, and MTS010-prioritize curves."""
     sec_cfg = config.statistics.secondary
     header = pd.read_csv(path, nrows=0).columns.tolist()
-    usecols = [c for c in [*_SEC_REQUIRED_COLS, "passed_str_profiling"] if c in header]
+    usecols = [c for c in [*_SEC_REQUIRED_COLS, "slope", "passed_str_profiling"] if c in header]
 
     df = pd.read_csv(path, usecols=usecols, low_memory=False)
     if df.empty:
@@ -113,7 +113,7 @@ def load_secondary_dose_response(path: Path, config: PipelineConfig) -> pd.DataF
     df["name"] = df["name"].fillna("").astype(str).str.strip()
     df = df[(df["depmap_id"] != "") & ((df["name"] != "") | (df["broad_id"] != ""))].copy()
 
-    for col in ("lower_limit", "r2", "auc", "ic50"):
+    for col in ("lower_limit", "r2", "auc", "ic50", "slope"):
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
         else:
@@ -133,15 +133,26 @@ def load_secondary_dose_response(path: Path, config: PipelineConfig) -> pd.DataF
         )
 
     # Left- and right-censor IC50 within [min_dose_uM, max_dose_uM].
+    # Guard against inverted 4PL fits (slope <= 0) whose upward crossings emit spurious low IC50s.
     min_d = float(sec_cfg.min_dose_uM)
     max_d = float(sec_cfg.max_dose_uM)
     ic50_raw = df["ic50"].to_numpy(dtype=np.float64, copy=False)
     lower_lim = df["lower_limit"].to_numpy(dtype=np.float64, copy=False)
     auc_vals = df["auc"].to_numpy(dtype=np.float64, copy=False)
+    slope_vals = df["slope"].to_numpy(dtype=np.float64, copy=False)
 
-    below_min = np.isfinite(ic50_raw) & (ic50_raw > 0.0) & (ic50_raw < min_d)
-    in_range = np.isfinite(ic50_raw) & (ic50_raw >= min_d) & (ic50_raw <= max_d)
-    over_max = np.isfinite(ic50_raw) & (ic50_raw > max_d)
+    inverted_slope = np.isfinite(slope_vals) & (slope_vals <= 0.0)
+    n_inverted_censored = int(np.sum(inverted_slope & np.isfinite(ic50_raw)))
+    if n_inverted_censored > 0:
+        logger.info(
+            "Secondary QC: censored %d inverted 4PL curves (slope <= 0) with finite IC50 as unreached (>%g uM).",
+            n_inverted_censored,
+            max_d,
+        )
+
+    below_min = (~inverted_slope) & np.isfinite(ic50_raw) & (ic50_raw > 0.0) & (ic50_raw < min_d)
+    in_range = (~inverted_slope) & np.isfinite(ic50_raw) & (ic50_raw >= min_d) & (ic50_raw <= max_d)
+    over_max = (~inverted_slope) & np.isfinite(ic50_raw) & (ic50_raw > max_d)
     resistant_na = (~np.isfinite(ic50_raw)) & (
         (np.isfinite(lower_lim) & (lower_lim >= 0.5))
         | (np.isfinite(auc_vals) & (auc_vals >= 0.5))
@@ -150,7 +161,7 @@ def load_secondary_dose_response(path: Path, config: PipelineConfig) -> pd.DataF
     ic50_censored = np.full(len(df), np.nan, dtype=np.float64)
     ic50_censored[below_min] = min_d
     ic50_censored[in_range] = ic50_raw[in_range]
-    ic50_censored[over_max | resistant_na] = max_d
+    ic50_censored[over_max | resistant_na | inverted_slope] = max_d
 
     df["ic50_censored_uM"] = ic50_censored
     df["is_ic50_reached"] = below_min | in_range

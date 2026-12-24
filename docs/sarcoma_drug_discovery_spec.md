@@ -387,4 +387,10 @@ PRISM 薬剤感受性データに対し Step 3 と同一の統計手法・符号
 - CLI ステップ: `--steps pathways`
 - 出力・可視化: `results/pathway_enrichment_crispr.csv`, `results/pathway_selenocysteine_genes.csv`, `results/pathway_redox_drugs.csv`, `results/pathway_seleno_drug_correlations.csv`, `data/processed/pathway_audit.json`, `results/pathway_selenocysteine_heatmap.png`
 
+### Step 4i: 臨床1ページ薬剤ドシエ自動生成 (`src/sarcoma_drug_discovery/generate_dossiers.py`)
+- Primary 承認薬（PK Reachable/Borderline）、Secondary FDR 検証薬（PK Reachable/Borderline）、バイオマーカー FDR 有意薬、および `dossiers.include_drugs` から上位候補を決定的に選定・重複排除する。
+- 各候補につき 4 パネル構成の1ページ視覚ドシエ（サブタイプ別 Primary 分布、PRISM Secondary 4PL 用量反応曲線＋ヒト遊離 Cmax、バイオマーカー層別化／`SLFN11` 発現相関／HC3 交絡感度、臨床スコアカード）と Markdown サマリー、一覧 `index.md` を生成する。
+- CLI ステップ: `--steps dossiers`
+- 出力: `results/dossiers/index.md`, `results/dossiers/dossier_{slug}.md`, `results/dossiers/dossier_{slug}.png`, `data/processed/dossier_audit.json`
+
 

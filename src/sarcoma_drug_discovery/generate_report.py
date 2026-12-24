@@ -1614,6 +1614,41 @@ def _build_pathway_report_section(
     return lines
 
 
+def _build_dossier_report_section(dossier_audit: dict[str, Any]) -> list[str]:
+    entries = dossier_audit.get("dossiers", []) if dossier_audit else []
+    if not entries:
+        return []
+    rows: list[list[str]] = []
+    for e in entries:
+        md_rel = f"dossiers/{e['md_file']}"
+        png_rel = f"dossiers/{e['png_file']}"
+        rows.append(
+            [
+                _md_escape(e.get("drug_name", "")),
+                f"`{e.get('focus_subtype', '')}`",
+                _md_escape(" / ".join(e.get("selection_reasons", []))),
+                f"{e.get('fda_status') or '－'}/{e.get('pmda_status') or '－'}",
+                _md_escape(e.get("sec_ic50_label", "")),
+                _md_escape(e.get("pk_ratio_label", "")),
+                _md_escape(e.get("pk_tier_label", "")),
+                _md_escape(e.get("confounder_status", "")),
+                f"[MD]({md_rel}) / [PNG]({png_rel})",
+            ]
+        )
+    return [
+        "",
+        "### 臨床1ページ薬剤ドシエ（上位候補サマリーカード）",
+        "",
+        f"自動選定された上位候補 **{len(entries)} 剤** の4パネル視覚ドシエ（[一覧](dossiers/index.md)）を生成しています。",
+        "",
+        _markdown_table(
+            ["薬剤名", "主要対象", "選定根拠", "FDA/PMDA", "Sec IC50", "遊離Cmax/IC50", "PK実現性", "交絡耐性", "リンク"],
+            rows,
+        ),
+        "",
+    ]
+
+
 def plot_biomarker_summary(
     expr_corr_df: pd.DataFrame,
     genetic_df: pd.DataFrame,
@@ -2075,6 +2110,10 @@ def run_generate_report(
     pw_seleno_df = _read_optional_csv(results_dir / "pathway_selenocysteine_genes.csv") if pathway_audit else pd.DataFrame()
     pw_redox_drugs_df = _read_optional_csv(results_dir / "pathway_redox_drugs.csv") if pathway_audit else pd.DataFrame()
     pw_couplings_df = _read_optional_csv(results_dir / "pathway_seleno_drug_correlations.csv") if pathway_audit else pd.DataFrame()
+    dossier_audit: dict[str, Any] = {}
+    da_path = proc_dir / "dossier_audit.json"
+    if config.dossiers.enabled and da_path.exists():
+        dossier_audit = json.loads(da_path.read_text(encoding="utf-8"))
     cohorts = summary["cohorts"]
     crispr_subtypes = cohorts["crispr"]["subtypes"]
     prism_subtypes = cohorts["prism"]["subtypes"]
@@ -2197,6 +2236,7 @@ def run_generate_report(
     has_conf_active = bool(confounder_audit)
     has_fus_active = bool(fusion_audit)
     has_pw_active = bool(pathway_audit)
+    has_dossier_active = bool(dossier_audit.get("dossiers"))
     tags: list[str] = ["Phase 1"]
     if has_sec_active:
         tags.append("Secondary 用量反応検証")
@@ -2210,6 +2250,8 @@ def run_generate_report(
         tags.append("融合遺伝子層別")
     if has_pw_active:
         tags.append("経路・セレノシステイン深掘り")
+    if has_dossier_active:
+        tags.append("臨床ドシエ")
     report_title = f"# 肉腫（Sarcoma）創薬標的・承認済み既存薬探索レポート（{' + '.join(tags)}）"
     report_lines: list[str] = [
         report_title,
@@ -2508,6 +2550,7 @@ def run_generate_report(
     pathway_section_lines = _build_pathway_report_section(
         pathway_audit, pw_enrich_df, pw_seleno_df, pw_redox_drugs_df, pw_couplings_df, config
     )
+    dossier_section_lines = _build_dossier_report_section(dossier_audit)
     fusion_citation_line = (
         f"- **DepMap 融合遺伝子**: `{fusion_audit['filename']}` (SHA-256: `{str(fusion_audit.get('sha256', ''))[:16]}...`)"
         if fusion_audit.get("filename")
@@ -2532,15 +2575,19 @@ def run_generate_report(
         else "- **臨床到達濃度（unbound Cmax）の未自動照合**: ウェット検証前に Secondary screen の IC50/AUC と臨床遊離血中濃度（unbound Cmax）の比較確認が必須。"
     )
     limitations_next = (
-        "- **今後の拡張推奨事項**: 上位候補の臨床1ページ薬剤ドシエ作成、直接GPX4阻害薬（RSL3/ML210等）を含むウェット検証、および患者由来オルガノイド/PDXでの検証。"
-        if (has_fus_active or has_pw_active)
+        "- **今後の拡張推奨事項**: 直接GPX4阻害薬（RSL3/ML210等）を含むウェット検証、併用療法・曝露動態（AUC/t1/2）の検討、および患者由来オルガノイド/PDXでの検証。"
+        if has_dossier_active
         else (
-            "- **今後の拡張推奨事項**: 融合遺伝子統合（FP-RMS vs FN-RMS 分離）、セレノシステイン経路の深掘り、および患者由来オルガノイドでの検証。"
-            if has_conf_active
+            "- **今後の拡張推奨事項**: 上位候補の臨床1ページ薬剤ドシエ作成、直接GPX4阻害薬（RSL3/ML210等）を含むウェット検証、および患者由来オルガノイド/PDXでの検証。"
+            if (has_fus_active or has_pw_active)
             else (
-                "- **今後の拡張推奨事項**: 増殖速度・培養形態・年齢層の統計的調整、融合遺伝子統合（FP-RMS vs FN-RMS 分離）、および患者由来オルガノイドでの検証。"
-                if (has_bm_active or has_pk_active)
-                else "- **Phase 2 推奨事項**: DepMap 発現量データ（`OmicsExpressionProteinCodingGenesTPMLogp1.csv`）による非発現遺伝子除外、Cmax 自動照合、および増殖速度補正。"
+                "- **今後の拡張推奨事項**: 融合遺伝子統合（FP-RMS vs FN-RMS 分離）、セレノシステイン経路の深掘り、および患者由来オルガノイドでの検証。"
+                if has_conf_active
+                else (
+                    "- **今後の拡張推奨事項**: 増殖速度・培養形態・年齢層の統計的調整、融合遺伝子統合（FP-RMS vs FN-RMS 分離）、および患者由来オルガノイドでの検証。"
+                    if (has_bm_active or has_pk_active)
+                    else "- **Phase 2 推奨事項**: DepMap 発現量データ（`OmicsExpressionProteinCodingGenesTPMLogp1.csv`）による非発現遺伝子除外、Cmax 自動照合、および増殖速度補正。"
+                )
             )
         )
     )
@@ -2553,6 +2600,7 @@ def run_generate_report(
             *conf_section_lines,
             *fusion_section_lines,
             *pathway_section_lines,
+            *dossier_section_lines,
             "",
             "## 6. 解析の限界（Limitations）と Phase 2 推奨事項",
             "",
@@ -2593,6 +2641,7 @@ def run_generate_report(
         "confounder_audit": confounder_audit,
         "fusion_audit": fusion_audit,
         "pathway_audit": pathway_audit,
+        "dossier_audit": dossier_audit,
         "exclusion_summary": {
             "excluded_non_cancer_or_type": cohorts.get("excluded_non_cancer_or_type", 0),
             "common_essentials_count": summary.get("common_essentials_count", 0),
