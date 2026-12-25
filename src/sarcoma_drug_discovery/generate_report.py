@@ -2645,11 +2645,11 @@ def run_generate_report(
                 f"- 優先スクリーン: `{secondary_audit.get('prefer_screen_id', 'MTS010')}` / "
                 f"IC50 打ち切り範囲: `[{secondary_audit.get('min_dose_uM', 0.00061)}, {secondary_audit.get('max_dose_uM', 10.0)}] µM` / "
                 f"AUC クリップ上限: `{secondary_audit.get('max_auc_clip', 1.5)}` / "
-                f"直交検証基準: `AUC差 <= {secondary_audit.get('min_auc_diff_max', -0.1)}`, `p < {config.statistics.exploratory_p_threshold}`, `R² >= {secondary_audit.get('min_median_r2', 0.3)}`, `IC50 < {secondary_audit.get('max_dose_uM', 10.0)} µM`"
+                f"Secondary名目基準: `AUC差 <= {secondary_audit.get('min_auc_diff_max', -0.1)}`, `p < {config.statistics.exploratory_p_threshold}`, `R² >= {secondary_audit.get('min_median_r2', 0.3)}`, `IC50 < {secondary_audit.get('max_dose_uM', 10.0)} µM`"
             ),
             "",
             _markdown_table(
-                ["サブタイプ", "Secondary n", "評価薬剤数", "全薬FDR検証", "Primary承認薬カバー", "直交検証 ✓", "IC50 < 1 µM"],
+                ["サブタイプ", "Secondary n", "評価薬剤数", "全薬FDR検証", "Primary承認薬カバー", "用量反応確認 ✓", "IC50 < 1 µM"],
                 sec_rows,
             ),
         ]

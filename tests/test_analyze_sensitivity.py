@@ -38,10 +38,11 @@ def test_primary_secondary_overlap_exact_counts() -> None:
     )
     sec_raw = pd.DataFrame(
         [
-            {"name": "trifluridine", "depmap_id": "EW1"},
-            {"name": "TRIFLURIDINE", "depmap_id": "EW2"},
-            {"name": "trifluridine", "depmap_id": "EW3"},
-            {"name": "trifluridine", "depmap_id": "OS1"},
+            {"name": "trifluridine", "depmap_id": "EW1", "auc": 0.4},
+            {"name": "TRIFLURIDINE", "depmap_id": "EW2", "auc": 0.5},
+            {"name": "trifluridine", "depmap_id": "EW3", "auc": 0.6},
+            {"name": "trifluridine", "depmap_id": "OS1", "auc": 0.8},
+            {"name": "trifluridine", "depmap_id": "OS2", "auc": np.nan},
         ]
     )
     sec_summary = {

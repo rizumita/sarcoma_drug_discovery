@@ -263,8 +263,12 @@ def compute_primary_secondary_overlap(
 
     subtypes = cohorts_prism.get("subtypes", {})
     meta_upper = prism_meta["drug_name"].fillna("").astype(str).str.strip().str.upper()
-    sec_names_upper = sec_raw_df["name"].fillna("").astype(str).str.strip().str.upper()
-    sec_ids_series = sec_raw_df["depmap_id"].dropna().astype(str).str.strip()
+    if "auc" in sec_raw_df.columns:
+        sec_df_use = sec_raw_df[pd.to_numeric(sec_raw_df["auc"], errors="coerce").notna()]
+    else:
+        sec_df_use = sec_raw_df
+    sec_names_upper = sec_df_use["name"].fillna("").astype(str).str.strip().str.upper()
+    sec_ids_series = sec_df_use["depmap_id"].dropna().astype(str).str.strip()
 
     rows: list[dict[str, Any]] = []
     for cohort in ("ewing_sarcoma", "pan_sarcoma"):
@@ -289,7 +293,7 @@ def compute_primary_secondary_overlap(
             p_cov = p_ids & cohort_ids
 
             s_mask = sec_names_upper == drug
-            s_ids = set(sec_ids_series.loc[sec_ids_series.index.intersection(sec_raw_df.index[s_mask])])
+            s_ids = set(sec_ids_series.loc[sec_ids_series.index.intersection(sec_df_use.index[s_mask])])
             s_cov = s_ids & cohort_ids
             ov = p_cov & s_cov
             rate = float(len(ov) / len(s_cov)) if len(s_cov) > 0 else np.nan
