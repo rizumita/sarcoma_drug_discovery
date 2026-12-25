@@ -745,3 +745,182 @@ def test_e2e_with_sl_resistance_and_pediatric_cohort_mock_tarball(mock_workspace
     assert "target_os_tarball" in meta["input_hashes"]
     assert meta["generated_files"]["sl_resistance_summary"] == "sl_resistance_summary.png"
     assert meta["generated_files"]["pediatric_target_os_summary"] == "pediatric_target_os_summary.png"
+
+
+def test_e2e_with_therapeutic_window_mock_inputs(mock_workspace) -> None:
+    import gzip
+    import io
+    import tarfile
+    import zipfile
+
+    import numpy as np
+
+    root, cfg, info = mock_workspace
+    raw_dir = root / "data" / "raw"
+    proc_dir = root / "data" / "processed"
+    results = root / "results"
+    rng = np.random.default_rng(789)
+
+    def _write_gct_gz(path, header, rows):
+        lines = ["#1.2", f"{len(rows)}\t{len(header) - 2}", "\t".join(header)]
+        for r in rows:
+            lines.append("\t".join(str(x) for x in r))
+        with gzip.open(path, "wt", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+
+    def _write_tsv_zip(path, member, df_obj):
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(member, df_obj.to_csv(sep="\t", index=False))
+
+    # Minimal GTEx v10 median TPM GCT
+    gtex_header = [
+        "Name", "Description",
+        "Heart_Left_Ventricle", "Brain_Cortex", "Kidney_Cortex", "Liver",
+        "Liver_Hepatocyte", "Lung", "Whole_Blood", "Spleen", "Nerve_Tibial",
+        "Pancreas", "Pancreas_Islets", "Colon_Sigmoid", "Cells_Cultured_fibroblasts",
+    ]
+    gtex_rows = [
+        ["ENSG1.1", "GPX4", 180.0, 290.0, 270.0, 210.0, 175.0, 300.0, 130.0, 180.0, 315.0, 220.0, 170.0, 120.0, 500.0],
+        ["ENSG2.1", "FXN", 2.8, 3.0, 2.2, 3.1, 3.4, 1.6, 0.6, 2.5, 1.9, 1.4, 1.2, 1.5, 4.0],
+        ["ENSG3.1", "PRAME", 0.1, 0.2, 0.8, 0.0, 0.0, 0.05, 0.0, 0.1, 0.0, 0.0, 0.0, 0.3, 1.0],
+        ["ENSG4.1", "SEPSECS", 2.5, 6.7, 8.5, 13.1, 16.0, 8.7, 1.1, 10.7, 12.3, 5.1, 6.2, 12.0, 15.0],
+        ["ENSG5.1", "CD276", 12.0, 5.0, 8.0, 6.0, 5.0, 25.0, 1.0, 9.0, 27.0, 7.0, 4.0, 10.0, 150.0],
+        ["ENSG6.1", "LRRC15", 0.2, 0.3, 0.1, 0.1, 0.1, 0.5, 0.0, 0.4, 0.8, 0.2, 0.1, 0.6, 200.0],
+    ]
+    _write_gct_gz(raw_dir / "mock_gtex.gct.gz", gtex_header, gtex_rows)
+
+    # Minimal HPA proteinatlas / subcellular / normal IHC
+    genes = ["GPX4", "FXN", "PRAME", "SEPSECS", "CD276", "LRRC15"]
+    pa_df = pd.DataFrame([
+        {"Gene": "GPX4", "Ensembl": "ENSG1", "Protein class": "Enzymes", "Secretome location": "", "Reliability (IH)": "Enhanced", "Gene description": "GPX4"},
+        {"Gene": "FXN", "Ensembl": "ENSG2", "Protein class": "Mitochondrial", "Secretome location": "", "Reliability (IH)": "Supported", "Gene description": "FXN"},
+        {"Gene": "PRAME", "Ensembl": "ENSG3", "Protein class": "Plasma proteins", "Secretome location": "", "Reliability (IH)": "Enhanced", "Gene description": "PRAME"},
+        {"Gene": "SEPSECS", "Ensembl": "ENSG4", "Protein class": "Enzymes", "Secretome location": "", "Reliability (IH)": "Approved", "Gene description": "SEPSECS"},
+        {"Gene": "CD276", "Ensembl": "ENSG5", "Protein class": "CD markers, Predicted membrane proteins", "Secretome location": "", "Reliability (IH)": "Supported", "Gene description": "CD276"},
+        {"Gene": "LRRC15", "Ensembl": "ENSG6", "Protein class": "Predicted membrane proteins", "Secretome location": "", "Reliability (IH)": "Approved", "Gene description": "LRRC15"},
+    ])
+    sub_df = pd.DataFrame([
+        {"Gene name": "PRAME", "Reliability": "Approved", "Main location": "Plasma membrane", "Additional location": ""},
+        {"Gene name": "LRRC15", "Reliability": "Supported", "Main location": "Plasma membrane", "Additional location": ""},
+    ])
+    ihc_df = pd.DataFrame([
+        {"Gene name": "GPX4", "Tissue": "Kidney", "Cell type": "tubules", "Level": "Medium", "Reliability": "Enhanced"},
+        {"Gene name": "FXN", "Tissue": "Caudate", "Cell type": "neuronal", "Level": "High", "Reliability": "Supported"},
+        {"Gene name": "PRAME", "Tissue": "Bone marrow", "Cell type": "hematopoietic", "Level": "Not detected", "Reliability": "Enhanced"},
+        {"Gene name": "CD276", "Tissue": "Kidney", "Cell type": "tubules", "Level": "Low", "Reliability": "Supported"},
+        {"Gene name": "LRRC15", "Tissue": "Heart muscle", "Cell type": "myocytes", "Level": "Not detected", "Reliability": "Approved"},
+    ])
+    _write_tsv_zip(raw_dir / "mock_proteinatlas.tsv.zip", "proteinatlas.tsv", pa_df)
+    _write_tsv_zip(raw_dir / "mock_subcellular.tsv.zip", "subcellular_location.tsv", sub_df)
+    _write_tsv_zip(raw_dir / "mock_normal_ihc.tsv.zip", "normal_ihc_data.tsv", ihc_df)
+
+    # DepMap expression covering mock sarcoma models + QC-excluded ACH-001275 check
+    model_df = pd.read_csv(raw_dir / cfg.data.files.model.filename)
+    model_ids = model_df["ModelID"].astype(str).tolist()
+    expr_df = pd.DataFrame(
+        {
+            "GPX4 (2879)": [6.5] * len(model_ids),
+            "FXN (2395)": [3.2] * len(model_ids),
+            "PRAME (23532)": [7.0 if m in set(info["ewing_ids"]) else 1.5 for m in model_ids],
+            "SEPSECS (51091)": [4.0] * len(model_ids),
+            "CD276 (80381)": [6.2] * len(model_ids),
+            "LRRC15 (131578)": [5.5] * len(model_ids),
+        },
+        index=model_ids,
+    )
+    expr_df.index.name = ""
+    expr_df.to_csv(raw_dir / "mock_tw_expr.csv")
+
+    # Minimal mock TCGA-SARC & TARGET-OS surfaceome tarballs
+    tme_genes = ["COL1A1", "COL1A2", "COL3A1", "DCN", "LUM", "FAP", "ACTA2", "PDGFRB", "PTPRC", "CD3D", "CD8A", "CD68"]
+    tb_genes = sorted(set(genes) | set(tme_genes))
+    pat_rows, smp_rows, expr_cols = [], [], {}
+    for i in range(24):
+        pid = f"TCGA-TW-{i:04d}"
+        sid = f"{pid}-01"
+        pat_rows.append({"PATIENT_ID": pid, "SUBTYPE": "SARC_LMS" if i < 12 else "SARC_DDLS"})
+        smp_rows.append({
+            "PATIENT_ID": pid, "SAMPLE_ID": sid, "SAMPLE_TYPE": "Primary",
+            "CANCER_TYPE_DETAILED": "Leiomyosarcoma" if i < 12 else "Dedifferentiated Liposarcoma",
+            "ONCOTREE_CODE": "LMS" if i < 12 else "DDLPS",
+        })
+        base_caf = float(rng.normal(0.0, 1.0))
+        vals = []
+        for g in tb_genes:
+            if g in {"COL1A1", "COL1A2", "COL3A1", "DCN", "LUM", "FAP", "ACTA2", "PDGFRB", "LRRC15", "CD276"}:
+                vals.append(float(np.exp(np.clip(5.0 + 1.5 * base_caf + rng.normal(0.0, 0.3), 0.1, 10.0))))
+            else:
+                vals.append(float(max(0.5, rng.lognormal(3.0, 0.8))))
+        expr_cols[sid] = vals
+    tb_expr = pd.DataFrame(expr_cols)
+    tb_expr.insert(0, "Entrez_Gene_Id", np.arange(1, len(tb_genes) + 1))
+    tb_expr.insert(0, "Hugo_Symbol", tb_genes)
+    with tarfile.open(raw_dir / "mock_tcga_surf.tar.gz", "w:gz") as tf:
+        for arcname, payload in (
+            ("sarc/data_clinical_patient.txt", pd.DataFrame(pat_rows).to_csv(sep="\t", index=False).encode("utf-8")),
+            ("sarc/data_clinical_sample.txt", pd.DataFrame(smp_rows).to_csv(sep="\t", index=False).encode("utf-8")),
+            ("sarc/data_mrna_seq_v2_rsem.txt", tb_expr.to_csv(sep="\t", index=False).encode("utf-8")),
+        ):
+            ti = tarfile.TarInfo(name=arcname)
+            ti.size = len(payload)
+            tf.addfile(ti, io.BytesIO(payload))
+
+    os_pat_rows, os_smp_rows, os_cols = [], [], {}
+    for i in range(16):
+        pid = f"TARGET-TW-{i:04d}"
+        sid = f"{pid}-01A"
+        os_pat_rows.append({"PATIENT_ID": pid})
+        os_smp_rows.append({"PATIENT_ID": pid, "SAMPLE_ID": sid, "SPECIMEN_TYPE": "Primary Tumor"})
+        os_cols[sid] = [float(max(0.1, rng.lognormal(2.0, 0.8))) for _ in tb_genes]
+    os_expr = pd.DataFrame(os_cols)
+    os_expr.insert(0, "Entrez_Gene_Id", np.arange(1, len(tb_genes) + 1))
+    os_expr.insert(0, "Hugo_Symbol", tb_genes)
+    with tarfile.open(raw_dir / "mock_os_surf.tar.gz", "w:gz") as tf:
+        for arcname, payload in (
+            ("os_target_gdc/data_clinical_patient.txt", pd.DataFrame(os_pat_rows).to_csv(sep="\t", index=False).encode("utf-8")),
+            ("os_target_gdc/data_clinical_sample.txt", pd.DataFrame(os_smp_rows).to_csv(sep="\t", index=False).encode("utf-8")),
+            ("os_target_gdc/data_mrna_seq_v2_rsem.txt", os_expr.to_csv(sep="\t", index=False).encode("utf-8")),
+        ):
+            ti = tarfile.TarInfo(name=arcname)
+            ti.size = len(payload)
+            tf.addfile(ti, io.BytesIO(payload))
+
+    cfg.data.files.omics_expression.filename = "mock_tw_expr.csv"
+    cfg.data.files.gtex_median_tpm.filename = "mock_gtex.gct.gz"
+    cfg.data.files.hpa_proteinatlas.filename = "mock_proteinatlas.tsv.zip"
+    cfg.data.files.hpa_normal_ihc.filename = "mock_normal_ihc.tsv.zip"
+    cfg.data.files.hpa_subcellular.filename = "mock_subcellular.tsv.zip"
+    cfg.data.files.tcga_surfaceome_tarball.filename = "mock_tcga_surf.tar.gz"
+    cfg.data.files.target_os_surfaceome_tarball.filename = "mock_os_surf.tar.gz"
+    cfg.statistics.therapeutic_window.enabled = True
+    cfg.statistics.therapeutic_window.fetch_missing_cbioportal = False
+
+    run_pipeline(cfg, root, steps=("preprocess", "therapeutic_window", "report"))
+
+    for fname in (
+        "therapeutic_window_dependencies.csv",
+        "surfaceome_adc_cart_targets.csv",
+        "therapeutic_window_summary.png",
+    ):
+        p = results / fname
+        assert p.exists() and p.stat().st_size > 0
+    assert (proc_dir / "therapeutic_window_audit.json").exists()
+
+    report_text = (results / "report.md").read_text(encoding="utf-8")
+    assert "正常臓器治療ウィンドウ・ADC/CAR-T 表面標的解析（Pillar 1: GTEx v10 + HPA）" in report_text
+    assert "IHC 未測定" in report_text
+    assert "RSEM 生値から GTEx v10 TPM" in report_text or "NEVER subtracted" in report_text
+    assert "GTEx v10" in report_text and "Human Protein Atlas (HPA)" in report_text
+
+    meta = json.loads((results / "run_metadata.json").read_text(encoding="utf-8"))
+    assert meta["therapeutic_window_audit"]["research_use_only"] is True
+    assert meta["generated_files"]["therapeutic_window_summary"] == "therapeutic_window_summary.png"
+    for k in (
+        "gtex_v10_median_tpm",
+        "hpa_proteinatlas",
+        "hpa_normal_ihc",
+        "hpa_subcellular_location",
+        "tcga_sarc_surfaceome_tarball",
+        "target_os_surfaceome_tarball",
+    ):
+        assert k in meta["input_hashes"]

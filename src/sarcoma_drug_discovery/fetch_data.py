@@ -338,6 +338,59 @@ def _manual_placement_message(
     )
 
 
+def build_surfaceome_cbioportal_panel(
+    config: PipelineConfig,
+    base_dir: Path,
+    *,
+    max_total_genes: int = 235,
+) -> list[str]:
+    """Compute the Pillar 1 surfaceome gene panel from local GTEx/HPA/DepMap inputs."""
+    from sarcoma_drug_discovery.analyze_therapeutic_window import (
+        DEFAULT_GTEX_FILENAME,
+        DEFAULT_HPA_PROTEINATLAS_FILENAME,
+        DEFAULT_HPA_SUBCELLULAR_FILENAME,
+        load_depmap_sarcoma_expression,
+        load_hpa_surfaceome_annotations,
+        parse_gtex_gct,
+        screen_depmap_surfaceome,
+        select_part_a_genes,
+        select_surfaceome_cbioportal_panel,
+        summarize_gtex_tissues,
+    )
+
+    raw_dir = base_dir / "data" / "raw"
+    results_dir = base_dir / "results"
+    gtex_path = raw_dir / (config.data.files.gtex_median_tpm.filename or DEFAULT_GTEX_FILENAME)
+    pa_path = raw_dir / (config.data.files.hpa_proteinatlas.filename or DEFAULT_HPA_PROTEINATLAS_FILENAME)
+    sub_path = raw_dir / (config.data.files.hpa_subcellular.filename or DEFAULT_HPA_SUBCELLULAR_FILENAME)
+    model_path = raw_dir / (config.data.files.model.filename or "Model.csv")
+    expr_path = raw_dir / (
+        config.data.files.omics_expression.filename
+        or "OmicsExpressionProteinCodingGenesTPMLogp1.csv"
+    )
+    ce_path = raw_dir / (
+        config.data.files.common_essentials.filename
+        or "CRISPRInferredCommonEssentials.csv"
+    )
+    required = [gtex_path, pa_path, sub_path, model_path, expr_path]
+    missing = [str(p) for p in required if not p.exists()]
+    if missing:
+        raise DataFetchError(
+            f"Cannot build surfaceome cBioPortal panel; missing local inputs: {missing}"
+        )
+
+    gtex_summary = summarize_gtex_tissues(parse_gtex_gct(gtex_path))
+    hpa_surf = load_hpa_surfaceome_annotations(pa_path, sub_path)
+    depmap_expr, subtype_models, _ = load_depmap_sarcoma_expression(model_path, expr_path)
+    part_a_sources = select_part_a_genes(results_dir, ce_path, top_n_per_subtype=5)
+    screen_df = screen_depmap_surfaceome(depmap_expr, subtype_models, hpa_surf, gtex_summary)
+    return select_surfaceome_cbioportal_panel(
+        screen_df,
+        part_a_genes=sorted(part_a_sources.keys()),
+        max_total_genes=max_total_genes,
+    )
+
+
 def fetch_all_data(
     config: PipelineConfig,
     base_dir: Path,
@@ -367,8 +420,15 @@ def fetch_all_data(
         ("gdsc1", config.data.files.gdsc1, False, False),
         ("tcga_sarc_tarball", config.data.files.tcga_sarc_tarball, False, False),
         ("target_os_tarball", config.data.files.target_os_tarball, False, False),
+        ("gtex_median_tpm", config.data.files.gtex_median_tpm, False, False),
+        ("hpa_proteinatlas", config.data.files.hpa_proteinatlas, False, False),
+        ("hpa_normal_ihc", config.data.files.hpa_normal_ihc, False, False),
+        ("hpa_subcellular", config.data.files.hpa_subcellular, False, False),
+        ("tcga_surfaceome_tarball", config.data.files.tcga_surfaceome_tarball, False, False),
+        ("target_os_surfaceome_tarball", config.data.files.target_os_surfaceome_tarball, False, False),
     ]
 
+    surfaceome_panel_cache: list[str] | None = None
     manifest: dict[str, dict[str, object]] = {}
     errors: list[str] = []
 
@@ -384,11 +444,18 @@ def fetch_all_data(
         elif spec.url:
             try:
                 if "/api/studies/" in spec.url and dest.name.endswith(".tar.gz"):
-                    from sarcoma_drug_discovery.analyze_patient_cohort import (
-                        get_patient_cohort_required_genes,
-                    )
+                    if key in {"tcga_surfaceome_tarball", "target_os_surfaceome_tarball"}:
+                        if surfaceome_panel_cache is None:
+                            surfaceome_panel_cache = build_surfaceome_cbioportal_panel(
+                                config, base_dir
+                            )
+                        req_genes: Sequence[str] = surfaceome_panel_cache
+                    else:
+                        from sarcoma_drug_discovery.analyze_patient_cohort import (
+                            get_patient_cohort_required_genes,
+                        )
 
-                    req_genes = get_patient_cohort_required_genes(config)
+                        req_genes = get_patient_cohort_required_genes(config)
                     logger.info(
                         "Fetching cBioPortal study bundle '%s' (%d genes) from %s -> %s",
                         key,

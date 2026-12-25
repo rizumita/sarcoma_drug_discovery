@@ -114,6 +114,36 @@ data:
       url: "https://www.cbioportal.org/api/studies/os_target_gdc"
       required_columns: []
       sha256: null
+    gtex_median_tpm:
+      filename: "GTEx_Analysis_v10_RNASeQCv2.4.2_gene_median_tpm.gct.gz"
+      url: "https://storage.googleapis.com/adult-gtex/bulk-gex/v10/rna-seq/GTEx_Analysis_v10_RNASeQCv2.4.2_gene_median_tpm.gct.gz"
+      required_columns: []
+      sha256: null
+    hpa_proteinatlas:
+      filename: "proteinatlas.tsv.zip"
+      url: "https://www.proteinatlas.org/download/proteinatlas.tsv.zip"
+      required_columns: []
+      sha256: null
+    hpa_normal_ihc:
+      filename: "normal_ihc_data.tsv.zip"
+      url: "https://www.proteinatlas.org/download/normal_ihc_data.tsv.zip"
+      required_columns: []
+      sha256: null
+    hpa_subcellular:
+      filename: "subcellular_location.tsv.zip"
+      url: "https://www.proteinatlas.org/download/subcellular_location.tsv.zip"
+      required_columns: []
+      sha256: null
+    tcga_surfaceome_tarball:
+      filename: "sarc_tcga_surfaceome.tar.gz"
+      url: "https://www.cbioportal.org/api/studies/sarc_tcga_pan_can_atlas_2018"
+      required_columns: []
+      sha256: null
+    target_os_surfaceome_tarball:
+      filename: "os_target_surfaceome.tar.gz"
+      url: "https://www.cbioportal.org/api/studies/os_target_gdc"
+      required_columns: []
+      sha256: null
 
 cohort:
   sarcoma_lineages:
@@ -342,6 +372,9 @@ statistics:
     min_corr_samples: 15
     endpoints:
       - "OS"
+  therapeutic_window:
+    enabled: true
+    fetch_missing_cbioportal: false
 
 approval:
   reference_csv: "data/reference/pmda_approved.csv"

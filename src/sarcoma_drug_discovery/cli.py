@@ -20,6 +20,7 @@ from sarcoma_drug_discovery.analyze_secondary import run_analyze_secondary
 from sarcoma_drug_discovery.analyze_sensitivity import run_analyze_sensitivity
 from sarcoma_drug_discovery.analyze_synthetic_lethality import run_analyze_synthetic_lethality
 from sarcoma_drug_discovery.analyze_targets import run_analyze_targets
+from sarcoma_drug_discovery.analyze_therapeutic_window import run_analyze_therapeutic_window
 from sarcoma_drug_discovery.config import PipelineConfig, load_config
 from sarcoma_drug_discovery.fetch_data import fetch_all_data
 from sarcoma_drug_discovery.generate_dossiers import run_generate_dossiers
@@ -43,6 +44,7 @@ ALL_STEPS = (
     "patient_cohort",
     "sl_resistance",
     "pediatric_cohort",
+    "therapeutic_window",
     "report",
 )
 
@@ -105,6 +107,15 @@ def run_pipeline(
             outputs["sl_resistance"] = run_analyze_synthetic_lethality(config, base_dir)
         elif step == "pediatric_cohort":
             outputs["pediatric_cohort"] = run_analyze_pediatric_cohort(config, base_dir)
+        elif step == "therapeutic_window":
+            if config.statistics.therapeutic_window.enabled:
+                outputs["therapeutic_window"] = run_analyze_therapeutic_window(
+                    config,
+                    base_dir,
+                    fetch_missing_cbioportal=config.statistics.therapeutic_window.fetch_missing_cbioportal,
+                )
+            else:
+                outputs["therapeutic_window"] = {"enabled": False, "skipped": True}
         elif step == "report":
             outputs["report"] = run_generate_report(
                 config,

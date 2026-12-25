@@ -68,7 +68,7 @@ uv run sarcoma-pipeline --config config.yaml --steps preprocess targets drugs re
 uv run sarcoma-pipeline --config config.yaml --steps fetch --force-fetch
 ```
 
-利用可能な `--steps`: `fetch`, `preprocess`, `targets`, `drugs`, `secondary`, `biomarkers`, `pk`, `confounders`, `fusions`, `pathways`, `dossiers`, `sensitivity`, `external_val`, `patient_cohort`, `sl_resistance`, `pediatric_cohort`, `report`
+利用可能な `--steps`: `fetch`, `preprocess`, `targets`, `drugs`, `secondary`, `biomarkers`, `pk`, `confounders`, `fusions`, `pathways`, `dossiers`, `sensitivity`, `external_val`, `patient_cohort`, `sl_resistance`, `pediatric_cohort`, `therapeutic_window`, `report`
 
 （任意）臨床到達濃度（`unbound Cmax`）参照テーブルは Liston & Davis (*Clin Cancer Res* 2017, `PMC5511563`) + FDA 添付文書補完から生成できます：
 
@@ -99,6 +99,7 @@ uv run pytest -v
 - `patient_tcga_sarc_pathway_scores.csv`, `patient_tcga_sarc_survival.csv`, `patient_tcga_sarc_tme_correlations.csv`, `patient_tcga_sarc_summary.png`: Phase 3B 実患者コホート照合 — TCGA-SARC（成人軟部肉腫）のサブタイプ横断発現、OS/PFS 生存解析（KM・多変量 Cox・比例ハザード検証）、TME/増殖相関（`patient_cohort` 実行時；ユーイング肉腫・横紋筋肉腫・骨肉腫は対象外）
 - `sl_genetic_dependencies.csv`, `resistance_crispr_combinations.csv`, `resistance_expression_markers.csv`, `sl_resistance_summary.png`: 遺伝的合成致死・陽性対照検証および薬剤耐性株における副次的感受性/併用標的・耐性発現マーカー解析（`sl_resistance` 実行時）
 - `pediatric_target_os_pathway_summary.csv`, `pediatric_target_os_survival.csv`, `pediatric_target_os_tme_correlations.csv`, `pediatric_target_os_summary.png`: 小児/AYA 骨肉腫（TARGET GDC `os_target_gdc`）のシグネチャ発現ランク・TME 相関・DepMap 骨肉腫一致度（`ACH-001275` 除外/全株併記）および打ち切り欠落監査付き OS 解析（`pediatric_cohort` 実行時）
+- `therapeutic_window_dependencies.csv`, `surfaceome_adc_cart_targets.csv`, `therapeutic_window_summary.png`: Pillar 1 正常臓器治療ウィンドウ（GTEx v10 重要臓器・細胞種別 TPM ＋ HPA 正常組織 IHC 信頼度ティア；IHC 未測定は安全とみなさない）および厳格 HPA 表面プロテオーム ADC/CAR-T 標的探索（`tumor_intrinsic` vs `caf_stroma_enriched` 分離・臨床陽性対照リカバリ・単位整合ルール適用；`therapeutic_window` 実行時）
 - `report.md`: 臨床共有向けサマリーレポート（ポジティブコントロール確認・限界・引用情報含む）
 - `run_metadata.json`: 実行日時、`config.yaml` スナップショット、入力 SHA-256、除外件数、バージョン情報
 
@@ -118,6 +119,8 @@ uv run pytest -v
   - **PRISM Repurposing Public 24Q2 / Secondary 19Q4**（Corsello et al., *Nature Cancer* 2020）
   - **TCGA-SARC PanCancer Atlas 2018**（cBioPortal REST API `sarc_tcga_pan_can_atlas_2018`、Cancer Genome Atlas Research Network, *Cell* 2017）
   - **TARGET GDC Osteosarcoma 2025**（cBioPortal REST API `os_target_gdc`、mRNA TPM プロファイル `os_target_gdc_mrna_seq_tpm`；小児/AYA 骨肉腫のみ。ユーイング肉腫・横紋筋肉腫の公開バルク RNA-seq は cBioPortal 上で利用不可）
+  - **GTEx v10**（`GTEx_Analysis_v10_RNASeQCv2.4.2_gene_median_tpm.gct.gz`、GTEx Consortium, *Science* 2020；バルク重要臓器 9 系統・23 組織＋`Liver_Hepatocyte`/`Pancreas_Islets` 等の細胞種別中央値 TPM）
+  - **Human Protein Atlas (HPA)**（`proteinatlas.tsv.zip`, `normal_ihc_data.tsv.zip`, `subcellular_location.tsv.zip`；Uhlén et al., *Science* 2015；CC BY-SA 3.0 / 4.0 ライセンスに従い利用）
   - **臨床 PK 参照値**: Liston & Davis (*Clin Cancer Res* 2017, `PMC5511563`) および FDA 添付文書・臨床薬理レビュー
   - **KEGG DRUG REST API**（`sarcoma-build-pmda-ref` / `enable_kegg_api`、既定 `false`）: 学術利用（非商用）限定ライセンス。生成物・再配布時は元データの利用規約を確認してください。
 - **解析結果の1ページ概要**: [docs/executive_summary_ja.md](docs/executive_summary_ja.md)

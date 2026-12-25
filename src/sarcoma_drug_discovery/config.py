@@ -66,6 +66,12 @@ class DataFilesConfig(BaseModel):
     gdsc1: FileSpec = Field(default_factory=FileSpec)
     tcga_sarc_tarball: FileSpec = Field(default_factory=FileSpec)
     target_os_tarball: FileSpec = Field(default_factory=FileSpec)
+    gtex_median_tpm: FileSpec = Field(default_factory=FileSpec)
+    hpa_proteinatlas: FileSpec = Field(default_factory=FileSpec)
+    hpa_normal_ihc: FileSpec = Field(default_factory=FileSpec)
+    hpa_subcellular: FileSpec = Field(default_factory=FileSpec)
+    tcga_surfaceome_tarball: FileSpec = Field(default_factory=FileSpec)
+    target_os_surfaceome_tarball: FileSpec = Field(default_factory=FileSpec)
 
 
 class DataConfig(BaseModel):
@@ -392,6 +398,13 @@ class PediatricCohortStatsConfig(BaseModel):
     endpoints: list[str] = Field(default_factory=lambda: ["OS"])
 
 
+class TherapeuticWindowConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    fetch_missing_cbioportal: bool = False
+
+
 class StatisticsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -419,6 +432,9 @@ class StatisticsConfig(BaseModel):
     )
     pediatric_cohort: PediatricCohortStatsConfig = Field(
         default_factory=PediatricCohortStatsConfig
+    )
+    therapeutic_window: TherapeuticWindowConfig = Field(
+        default_factory=TherapeuticWindowConfig
     )
 
 
