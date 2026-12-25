@@ -357,16 +357,141 @@ def test_survival_suppressed_when_no_censoring_times(tmp_path: Path) -> None:
     os_ep = audit["endpoint_summary"]["OS"]
     assert os_ep["censoring_ok"] is False
     assert os_ep["n_censored"] == 0
-    assert os_ep["n_living_missing_time"] == os_ep["n_living_total"]
-    assert os_ep["survival_models_run"] is False
+    assert os_ep["n_living_with_time"] == 0
+    assert os_ep["living_time_completeness"] == 0.0
+    assert os_ep["n_living_missing_time"] == os_ep["n_living"]
+    assert os_ep["survival_models_run"] == 0
+    assert audit["survival_models_run"] == 0
 
     sv_df = pd.read_csv(tmp_path / "results" / "pediatric_target_os_survival.csv")
     assert sv_df["status"].str.startswith("invalid_no_censoring_time").all()
     assert sv_df["uni_hr"].isna().all()
     assert sv_df["adj_hr"].isna().all()
     assert sv_df["logrank_p"].isna().all()
+    assert (sv_df["living_time_completeness"] == 0.0).all()
     assert sv_df["vital_status_diff_z_dec_vs_liv"].notna().all()
     assert (tmp_path / "results" / "pediatric_target_os_summary.png").stat().st_size > 1000
+
+
+def test_survival_suppressed_on_partial_censoring_time(tmp_path: Path) -> None:
+    """Suppress survival models when n_censored < 5 or living_time_completeness < 0.5."""
+    cfg = load_config("config.yaml")
+    pat_df, smp_df, expr_df = _make_mock_target_os_tables(seed=29)
+    liv_idx = pat_df.index[pat_df["OS_STATUS"] == "0:LIVING"].tolist()
+    assert len(liv_idx) >= 6
+    # Leave only 1 living patient with OS_MONTHS (both < 5 and < 0.5 completeness)
+    pat_df.loc[liv_idx[1:], "OS_MONTHS"] = np.nan
+    _write_target_tarball(
+        tmp_path / "data" / "raw" / "os_target_gdc.tar.gz",
+        pat_df,
+        smp_df,
+        expr_df,
+        meta_fetch={"molecular_profile_id": "os_target_gdc_mrna_seq_tpm"},
+    )
+
+    audit = run_analyze_pediatric_cohort(cfg, tmp_path)
+    os_ep = audit["endpoint_summary"]["OS"]
+    assert os_ep["n_censored"] == 1
+    assert os_ep["n_living_with_time"] == 1
+    assert os_ep["living_time_completeness"] < 0.5
+    assert os_ep["censoring_ok"] is False
+    assert os_ep["survival_models_run"] == 0
+    assert audit["survival_models_run"] == 0
+    assert "incomplete censoring" in os_ep["note"].lower()
+
+    sv_df = pd.read_csv(tmp_path / "results" / "pediatric_target_os_survival.csv")
+    assert sv_df["status"].str.startswith("invalid_incomplete_censoring_time").all()
+    assert sv_df["uni_hr"].isna().all()
+    assert sv_df["adj_hr"].isna().all()
+    assert sv_df["logrank_p"].isna().all()
+
+
+def test_survival_passes_when_censoring_sufficient_and_models_run_count(tmp_path: Path) -> None:
+    """When n_censored >= 5 and living_time_completeness >= 0.5, survival models run and count matches CSV."""
+    cfg = load_config("config.yaml")
+    pat_df, smp_df, expr_df = _make_mock_target_os_tables(seed=31)
+    # Remove OS_MONTHS for just 20% of living patients (completeness = ~0.8 >= 0.5, n_censored >= 5)
+    liv_idx = pat_df.index[pat_df["OS_STATUS"] == "0:LIVING"].tolist()
+    n_drop = max(1, len(liv_idx) // 5)
+    pat_df.loc[liv_idx[:n_drop], "OS_MONTHS"] = np.nan
+    _write_target_tarball(
+        tmp_path / "data" / "raw" / "os_target_gdc.tar.gz",
+        pat_df,
+        smp_df,
+        expr_df,
+        meta_fetch={"molecular_profile_id": "os_target_gdc_mrna_seq_tpm"},
+    )
+
+    audit = run_analyze_pediatric_cohort(cfg, tmp_path)
+    sv_df = pd.read_csv(tmp_path / "results" / "pediatric_target_os_survival.csv")
+    expected_run = int((sv_df["status"] == "evaluated").sum())
+    os_ep = audit["endpoint_summary"]["OS"]
+    assert os_ep["n_censored"] >= 5
+    assert os_ep["living_time_completeness"] >= 0.5
+    assert os_ep["censoring_ok"] is True
+    assert expected_run > 0
+    assert os_ep["survival_models_run"] == expected_run
+    assert audit["survival_models_run"] == expected_run
+
+
+def test_status_specific_survival_time_fallback(tmp_path: Path) -> None:
+    """Deceased patients never fall back to follow-up; living patients never use DAYS_TO_DEATH."""
+    pat_df, smp_df, expr_df = _make_mock_target_os_tables(seed=37)
+    pat_df = pat_df.drop(columns=["OS_MONTHS"])
+    pat_df["DAYS_TO_DEATH"] = np.nan
+    pat_df["DAYS_LAST_FOLLOWUP"] = np.nan
+    # P0000 deceased with ONLY DAYS_LAST_FOLLOWUP -> OS_MONTHS must stay NaN
+    pat_df.loc[0, "OS_STATUS"] = "1:DECEASED"
+    pat_df.loc[0, "DAYS_LAST_FOLLOWUP"] = 400.0
+    # P0001 deceased with DAYS_TO_DEATH -> OS_MONTHS = 304.375 / 30.4375 = 10.0
+    pat_df.loc[1, "OS_STATUS"] = "1:DECEASED"
+    pat_df.loc[1, "DAYS_TO_DEATH"] = 304.375
+    # P0002 living with ONLY DAYS_TO_DEATH -> OS_MONTHS must stay NaN
+    pat_df.loc[2, "OS_STATUS"] = "0:LIVING"
+    pat_df.loc[2, "DAYS_TO_DEATH"] = 500.0
+    # P0003 living with DAYS_LAST_FOLLOWUP -> OS_MONTHS = 608.75 / 30.4375 = 20.0
+    pat_df.loc[3, "OS_STATUS"] = "0:LIVING"
+    pat_df.loc[3, "DAYS_LAST_FOLLOWUP"] = 608.75
+
+    tb_path = _write_target_tarball(tmp_path / "os_fallback.tar.gz", pat_df, smp_df, expr_df)
+    clin, _, _ = load_target_os_bundle(tb_path)
+    assert pd.isna(clin.loc["TARGET-40-P0000", "OS_MONTHS"])
+    assert math.isclose(float(clin.loc["TARGET-40-P0001", "OS_MONTHS"]), 10.0, rel_tol=1e-6)
+    assert pd.isna(clin.loc["TARGET-40-P0002", "OS_MONTHS"])
+    assert math.isclose(float(clin.loc["TARGET-40-P0003", "OS_MONTHS"]), 20.0, rel_tol=1e-6)
+
+
+def test_depmap_os_concordance_statistic_unit_metadata(tmp_path: Path) -> None:
+    cfg = load_config("config.yaml")
+    genes = get_patient_cohort_required_genes(cfg)
+    rng = np.random.default_rng(7)
+    base_expr = rng.uniform(2.0, 9.0, size=len(genes))
+    expr_target_os = pd.DataFrame(
+        np.tile(base_expr, (6, 1)),
+        index=[f"P{i}" for i in range(6)],
+        columns=genes,
+    )
+    raw_target = pd.DataFrame({"seleno_core": np.full(6, 5.0)}, index=expr_target_os.index)
+    model_df = pd.DataFrame(
+        [
+            {"ModelID": "ACH-000001", "PatientID": "PT-A", "OncotreePrimaryDisease": "Osteosarcoma"},
+            {"ModelID": "ACH-000002", "PatientID": "PT-B", "OncotreePrimaryDisease": "Osteosarcoma"},
+        ]
+    )
+    dm_mat = pd.DataFrame(
+        [base_expr + 0.1, base_expr - 0.1],
+        index=["ACH-000001", "ACH-000002"],
+        columns=[f"{g} ({i+1})" for i, g in enumerate(genes)],
+    )
+    dm_mat.index.name = "ModelID"
+    model_df.to_csv(tmp_path / "Model.csv", index=False)
+    dm_mat.to_csv(tmp_path / "OmicsExpressionProteinCodingGenesTPMLogp1.csv")
+
+    res = _compute_depmap_os_concordance(expr_target_os, raw_target, cfg, tmp_path)
+    assert res["statistic_unit"] == "across_genes_cohort_median"
+    assert "not patient-level" in res["statistic_unit_note"].lower()
+    assert res["qc_excluded"]["statistic_unit"] == "across_genes_cohort_median"
+    assert res["all_os"]["statistic_unit"] == "across_genes_cohort_median"
 
 
 def test_missing_tarball_empty_safe_fallback(tmp_path: Path) -> None:

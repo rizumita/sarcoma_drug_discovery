@@ -2492,13 +2492,33 @@ def _build_sl_resistance_report_section(
     sl_dep_df: pd.DataFrame,
     res_crispr_df: pd.DataFrame,
     res_expr_df: pd.DataFrame,
+    *,
+    fdr_threshold: float = 0.05,
 ) -> list[str]:
     """Render Track A synthetic lethality & drug resistance summary in results/report.md."""
     if not sl_audit or sl_audit.get("status") != "completed":
         return []
 
+    thr = float(sl_audit.get("fdr_threshold", fdr_threshold))
+    thr_label = f"{thr:g}"
     cohorts = sl_audit.get("cohorts", {})
     pc_sum = sl_audit.get("positive_controls_summary", {})
+    exp_comp = sl_audit.get("export_completeness", {})
+    n_cfg = sl_audit.get("n_alterations_configured", len(sl_audit.get("genetic_sl", {})))
+    n_eval = sl_audit.get(
+        "n_alterations_evaluated",
+        sum(1 for v in sl_audit.get("genetic_sl", {}).values() if isinstance(v, dict) and v.get("tested")),
+    )
+    skipped = sl_audit.get("skipped_alterations", [])
+    skipped_str = (
+        ", ".join(
+            f"`{s.get('alteration', '')}` ({s.get('reason', '')})"
+            for s in skipped
+            if isinstance(s, dict)
+        )
+        if skipped
+        else "なし"
+    )
     lines: list[str] = [
         "",
         "### 合成致死・薬剤耐性メカニズム・併用標的候補サマリー（Track A: `sl_resistance`）",
@@ -2510,12 +2530,44 @@ def _build_sl_resistance_report_section(
             f"図表: `sl_resistance_summary.png`"
         ),
         (
-            f"- **陽性対照確認**: **`{pc_sum.get('n_passed', 0)} / {pc_sum.get('n_tested', 0)}`** 通過"
-            f"（期待 `{pc_sum.get('n_expected', 0)}`）"
+            f"- **評価バイオマーカー数**: **`{n_eval} / {n_cfg}`**（スキップ: {skipped_str}）"
         ),
+        (
+            f"- **陽性対照内訳（単一pass/fail判定を廃止）**: 検定 **`{pc_sum.get('n_tested', 0)}/{pc_sum.get('n_expected', 0)}`**、"
+            f"未調整方向一致 **`{pc_sum.get('n_direction_concordant_unadj', 0)}/{pc_sum.get('n_tested', 0)}`**"
+            f"（`unadj p < 0.05`: **`{pc_sum.get('n_unadj_p_lt_005', 0)}`**）、"
+            f"調整後方向一致 **`{pc_sum.get('n_direction_concordant_adj', 0)}/{pc_sum.get('n_tested', 0)}`**"
+            f"（`adj p < 0.05`: **`{pc_sum.get('n_adj_p_lt_005', 0)}`**）"
+        ),
+        f"- **多重検定スコープ（`fdr_scope`）**: {sl_audit.get('fdr_scope_note', '')}",
         f"- **符号規約**: {sl_audit.get('sign_convention', '')}",
-        "",
     ]
+
+    if exp_comp:
+        lines.append(
+            f"- **CSV 出力完全性（FDR < {thr_label}）**: "
+            f"SL **`{exp_comp.get('sl_total_rows_exported', 0)}`** 行"
+            f"（GW有意欠落 `{exp_comp.get('sl_n_missing_gw_sig', '?')}` / 調整後有意 `{exp_comp.get('sl_total_adj_fdr_sig', '?')}` 件・欠落 **`{exp_comp.get('sl_n_missing_adj_sig', '?')}`**）、"
+            f"耐性CRISPR **`{exp_comp.get('resistance_crispr_total_rows_exported', 0)}`** 行"
+            f"（GW有意 `{exp_comp.get('resistance_crispr_total_gw_fdr_sig', '?')}` 件・欠落 `{exp_comp.get('resistance_crispr_n_missing_gw_sig', '?')}` / "
+            f"調整後有意 `{exp_comp.get('resistance_crispr_total_adj_fdr_sig', '?')}` 件・欠落 **`{exp_comp.get('resistance_crispr_n_missing_adj_sig', '?')}`**）、"
+            f"発現マーカー **`{exp_comp.get('resistance_expr_total_rows_exported', 0)}`** 行"
+            f"（パネル有意 `{exp_comp.get('resistance_expr_total_panel_fdr_sig', '?')}` 件・欠落 `{exp_comp.get('resistance_expr_n_missing_panel_sig', '?')}` / "
+            f"調整後有意 `{exp_comp.get('resistance_expr_total_adj_fdr_sig', '?')}` 件・欠落 `{exp_comp.get('resistance_expr_n_missing_adj_sig', '?')}`）"
+        )
+
+    coamp = sl_audit.get("coamplification", {}).get("MDM2_amp_vs_CDK4_amp", {})
+    if coamp:
+        shared_ids = ", ".join(f"`{m}`" for m in coamp.get("shared_model_ids", []))
+        lines.append(
+            f"- **`MDM2_amp` / `CDK4_amp` 共増幅重複**: "
+            f"`MDM2_amp n={coamp.get('n_mdm2', 0)}`, `CDK4_amp n={coamp.get('n_cdk4', 0)}`, "
+            f"共有 **`{coamp.get('n_shared', 0)}/{coamp.get('n_union', 0)}`**"
+            f"（Jaccard **`{_fmt_float(coamp.get('jaccard'), digits=4)}`**"
+            + (f"、共有株: {shared_ids}" if shared_ids else "")
+            + "）。両者のシグナルは独立と解釈できない。"
+        )
+    lines.append("")
 
     pc_dict = sl_audit.get("positive_controls", {})
     if pc_dict:
@@ -2528,7 +2580,9 @@ def _build_sl_resistance_report_section(
                 if info.get("ci95_low") is not None and info.get("ci95_high") is not None
                 else "－"
             )
-            passed_str = "✓" if info.get("passed") is True else ("－" if not info.get("present") else "✗")
+            unadj_dir = "✓" if info.get("direction_concordant_unadj") is True else "✗"
+            adj_dir = "✓" if info.get("direction_concordant_adj") is True else ("✗" if info.get("direction_concordant_adj") is False else "－")
+            warn_str = "⚠" if info.get("small_sample_hc3_warning") is True else "－"
             pc_rows.append(
                 [
                     _md_escape(key),
@@ -2536,20 +2590,18 @@ def _build_sl_resistance_report_section(
                     f"{info.get('n_alt', 0)} / {info.get('n_wt', 0)}",
                     _fmt_float(info.get("mean_diff")),
                     ci_str,
-                    _fmt_float(info.get("welch_p")),
-                    _fmt_float(info.get("bh_fdr_genome_wide")),
-                    _fmt_float(info.get("adj_beta")),
-                    _fmt_float(info.get("adj_p")),
-                    passed_str,
+                    f"{unadj_dir} ({_fmt_float(info.get('unadj_p', info.get('welch_p')))})",
+                    f"{adj_dir} β={_fmt_float(info.get('adj_beta'))} (p={_fmt_float(info.get('adj_p'))})",
+                    f"{_fmt_float(info.get('max_leverage'), digits=3)} {warn_str}",
                 ]
             )
         if pc_rows:
             lines.extend(
                 [
-                    "#### 遺伝的合成致死 陽性対照チェック（`sl_genetic_dependencies.csv`）",
+                    "#### 遺伝的合成致死 陽性対照内訳（`sl_genetic_dependencies.csv`）",
                     "",
                     _markdown_table(
-                        ["変異→標的", "期待方向", "n_alt / n_wt", "mean_diff", "95% CI", "Welch p", "FDR(GW)", "調整β", "調整p", "判定"],
+                        ["変異→標的", "期待方向", "n_alt / n_wt", "mean_diff", "95% CI", "未調整方向 (p)", "調整方向 β (p)", "max leverage / HC3注意"],
                         pc_rows,
                     ),
                     "",
@@ -2558,26 +2610,70 @@ def _build_sl_resistance_report_section(
 
     gen_sl = sl_audit.get("genetic_sl", {})
     if gen_sl:
-        g_rows = [
-            [
-                _md_escape(alt),
-                f"{info.get('n_alt', 0)} / {info.get('n_wt', 0)}",
-                "実施" if info.get("tested") else "スキップ",
-                str(info.get("n_fdr05_genome_wide", 0)),
-                str(info.get("n_fdr05_non_ce", 0)),
-                str(info.get("n_fdr05_adj_non_ce", 0)),
-            ]
-            for alt, info in gen_sl.items()
-            if isinstance(info, dict)
-        ]
+        g_rows = []
+        for alt, info in gen_sl.items():
+            if not isinstance(info, dict):
+                continue
+            gw_sig = info.get("n_gw_fdr_sig", 0)
+            gw_non_ce = info.get("n_gw_fdr_sig_non_ce", 0)
+            adj_non_ce = info.get("n_adj_fdr_sig_non_ce", 0)
+            lev = info.get("max_leverage")
+            warn = "⚠" if info.get("small_sample_hc3_warning") is True else "－"
+            g_rows.append(
+                [
+                    _md_escape(alt),
+                    f"{info.get('n_alt', 0)} / {info.get('n_wt', 0)}",
+                    "実施" if info.get("tested") else f"スキップ ({info.get('skip_reason', '')})",
+                    str(gw_sig),
+                    str(gw_non_ce),
+                    str(adj_non_ce),
+                    str(info.get("n_rows_exported", 0)),
+                    f"{_fmt_float(lev, digits=3)} {warn}" if lev is not None else "－",
+                ]
+            )
         lines.extend(
             [
-                "#### 遺伝子変異・増幅層別化の検定サマリー",
+                f"#### 遺伝子変異・増幅層別化の検定サマリー（FDR < {thr_label}、per-alteration BH）",
                 "",
                 _markdown_table(
-                    ["バイオマーカー", "n_alt / n_wt", "状態", "GW FDR<0.05", "非CE FDR<0.05", "調整後 非CE FDR<0.05"],
+                    ["バイオマーカー", "n_alt / n_wt", "状態", f"GW FDR<{thr_label}", f"非CE GW<{thr_label}", f"調整後 非CE<{thr_label}", "CSV出力行", "max leverage / HC3注意"],
                     g_rows,
                 ),
+                "",
+            ]
+        )
+
+    qc_sens = sl_audit.get("qc_excluded_sensitivity", {})
+    if qc_sens:
+        qc_id = qc_sens.get("excluded_model_id", "ACH-001275")
+        sl_chg = qc_sens.get("sl_alterations_with_change", {})
+        chg_parts = []
+        for alt in ("MDM2_amp", "CDK4_amp", "RB1_loss"):
+            c = sl_chg.get(alt, {})
+            if c:
+                chg_parts.append(
+                    f"`{alt}` GW {c.get('base_n_gw_fdr_sig', 0)}→{c.get('qc_n_gw_fdr_sig', 0)} / "
+                    f"adj {c.get('base_n_adj_fdr_sig', 0)}→{c.get('qc_n_adj_fdr_sig', 0)}"
+                )
+        dr_chg = qc_sens.get("drug_resistance_affected_drugs", {})
+        dr_parts = []
+        for d_key, d_info in dr_chg.items():
+            if d_info.get("base_crispr_n_adj_fdr_sig") != d_info.get("qc_crispr_n_adj_fdr_sig"):
+                dr_parts.append(
+                    f"`{d_key}` adj {d_info.get('base_crispr_n_adj_fdr_sig', 0)}→{d_info.get('qc_crispr_n_adj_fdr_sig', 0)}"
+                )
+        rb1_qc = qc_sens.get("positive_controls_qc_excluded", {}).get("RB1_loss->CDK4", {})
+        rb1_str = (
+            f" / `RB1_loss→CDK4` `mean_diff={_fmt_float(rb1_qc.get('mean_diff'))}`, `unadj_p={_fmt_float(rb1_qc.get('unadj_p'))}`"
+            if rb1_qc
+            else ""
+        )
+        lines.extend(
+            [
+                f"- **`{qc_id}` QC除外感度分析**: CRISPR包含=`{qc_sens.get('present_in_crispr_pan_sarcoma')}`"
+                + (f"（{', '.join(chg_parts)}）" if chg_parts else "")
+                + rb1_str
+                + (f" / 薬剤耐性変動: {', '.join(dr_parts)}" if dr_parts else ""),
                 "",
             ]
         )
@@ -2586,9 +2682,15 @@ def _build_sl_resistance_report_section(
         cand_df = res_crispr_df[
             (res_crispr_df["is_common_essential"] == False)  # noqa: E712
             & (res_crispr_df["spearman_rho"] < 0)
-            & (res_crispr_df["bh_fdr_genome_wide"] < 0.05)
+            & (res_crispr_df["bh_fdr_genome_wide"] < thr)
         ].sort_values(["bh_fdr_genome_wide", "spearman_rho"])
         if not cand_df.empty:
+            top_c = cand_df.head(15)
+            min_adj_fdr_c = (
+                float(top_c["bh_fdr_subtype_adj"].dropna().min())
+                if "bh_fdr_subtype_adj" in top_c.columns and top_c["bh_fdr_subtype_adj"].notna().any()
+                else float("nan")
+            )
             c_rows = [
                 [
                     _md_escape(r.get("screen", "")),
@@ -2599,15 +2701,23 @@ def _build_sl_resistance_report_section(
                     _fmt_float(r.get("spearman_p")),
                     _fmt_float(r.get("bh_fdr_genome_wide")),
                     _fmt_float(r.get("subtype_adj_p")),
+                    _fmt_float(r.get("bh_fdr_subtype_adj")),
                 ]
-                for _, r in cand_df.head(15).iterrows()
+                for _, r in top_c.iterrows()
             ]
+            adj_note = (
+                f"表示候補の最小 `bh_fdr_subtype_adj = {_fmt_float(min_adj_fdr_c, digits=3)}`（探索的仮説のみ；相乗効果・併用安全性は未検証）。"
+                if np.isfinite(min_adj_fdr_c)
+                else "探索的仮説のみ；相乗効果・併用安全性は未検証。"
+            )
             lines.extend(
                 [
-                    "#### 耐性株における副次的感受性・併用標的候補（非CE・ρ<0・GW FDR<0.05、上位15、`resistance_crispr_combinations.csv`）",
+                    f"#### 耐性株における副次的感受性・併用標的候補（非CE・ρ<0・GW FDR<{thr_label}、上位15、`resistance_crispr_combinations.csv`）",
+                    "",
+                    f"> **解釈上の注意（per-drug BH、未調整 vs サブタイプ調整）**: {adj_note}",
                     "",
                     _markdown_table(
-                        ["スクリーン", "薬剤", "標的遺伝子", "n", "Spearman ρ", "p", "FDR(GW)", "サブタイプ調整p"],
+                        ["スクリーン", "薬剤", "標的遺伝子", "n", "Spearman ρ", "p", "FDR(GW未調整)", "サブタイプ調整p", "FDR(調整後)"],
                         c_rows,
                     ),
                     "",
@@ -2615,7 +2725,12 @@ def _build_sl_resistance_report_section(
             )
 
     if not res_expr_df.empty and "bh_fdr_panel" in res_expr_df.columns:
-        sig_expr = res_expr_df[res_expr_df["bh_fdr_panel"] < 0.05].sort_values("bh_fdr_panel")
+        min_expr_adj = (
+            float(res_expr_df["bh_fdr_subtype_adj"].dropna().min())
+            if "bh_fdr_subtype_adj" in res_expr_df.columns and res_expr_df["bh_fdr_subtype_adj"].notna().any()
+            else float("nan")
+        )
+        sig_expr = res_expr_df[res_expr_df["bh_fdr_panel"] < thr].sort_values("bh_fdr_panel")
         if not sig_expr.empty:
             e_rows = [
                 [
@@ -2626,15 +2741,22 @@ def _build_sl_resistance_report_section(
                     _fmt_float(r.get("spearman_rho"), digits=2),
                     _fmt_float(r.get("bh_fdr_panel")),
                     _fmt_float(r.get("subtype_adj_p")),
+                    _fmt_float(r.get("bh_fdr_subtype_adj")),
                 ]
                 for _, r in sig_expr.head(15).iterrows()
             ]
+            expr_note = (
+                f"全マーカー最小 `bh_fdr_subtype_adj = {_fmt_float(min_expr_adj, digits=4)}`（per-drug BH）。"
+                if np.isfinite(min_expr_adj)
+                else ""
+            )
             lines.extend(
                 [
-                    "#### 耐性/感受性 発現マーカー相関（パネル FDR<0.05、上位15、`resistance_expression_markers.csv`）",
+                    f"#### 耐性/感受性 発現マーカー相関（パネル FDR<{thr_label}、上位15、`resistance_expression_markers.csv`）",
                     "",
+                    *( [f"> {expr_note}", ""] if expr_note else [] ),
                     _markdown_table(
-                        ["スクリーン", "薬剤", "マーカー", "n", "Spearman ρ", "パネルFDR", "サブタイプ調整p"],
+                        ["スクリーン", "薬剤", "マーカー", "n", "Spearman ρ", "パネルFDR", "サブタイプ調整p", "FDR(調整後)"],
                         e_rows,
                     ),
                     "",
@@ -2660,6 +2782,7 @@ def _build_pediatric_cohort_report_section(
     rank_cmp = ped_audit.get("pathway_rank_vs_tcga_sarc", {})
     tme_cmp = ped_audit.get("tme_concordance_vs_tcga_sarc", {})
     dm_cmp = ped_audit.get("depmap_os_concordance", {})
+    models_run = ped_audit.get("survival_models_run", os_ep.get("survival_models_run", 0))
 
     lines: list[str] = [
         "",
@@ -2682,13 +2805,24 @@ def _build_pediatric_cohort_report_section(
     ]
 
     if os_ep:
+        n_liv = os_ep.get("n_living", os_ep.get("n_living_total", 0))
+        n_liv_t = os_ep.get("n_living_with_time", 0)
+        comp = os_ep.get("living_time_completeness")
+        comp_str = f"{float(comp) * 100.0:.1f}%" if comp is not None and np.isfinite(float(comp)) else "－"
+        min_cens = os_ep.get("min_censored_required", 5)
+        min_comp = os_ep.get("min_living_time_completeness_required", 0.5)
+        guard_str = (
+            f"`n_censored={os_ep.get('n_censored', 0)}`（基準 `>={min_cens}`）、"
+            f"`living_time_completeness={comp_str}`（`{n_liv_t}/{n_liv}`、基準 `>={float(min_comp)*100:.0f}%`）、"
+            f"`survival_models_run={models_run}`"
+        )
         if os_ep.get("censoring_ok"):
             lines.append(
-                f"- **OS 生存解析**: `n={os_ep.get('n_valid', 0)}`（イベント `{os_ep.get('n_events', 0)}` / 打ち切り `{os_ep.get('n_censored', 0)}`）"
+                f"- **OS 生存解析**: `n={os_ep.get('n_valid', 0)}`（イベント `{os_ep.get('n_events', 0)}` / 打ち切り `{os_ep.get('n_censored', 0)}`、{guard_str}）"
             )
         else:
             lines.append(
-                f"- **OS 生存解析（打ち切り欠落のため抑制）**: {os_ep.get('note', '')}"
+                f"- **OS 生存解析（打ち切り欠落のため抑制）**: {guard_str}。{os_ep.get('note', '')}"
             )
         lines.append("")
 
@@ -2705,11 +2839,14 @@ def _build_pediatric_cohort_report_section(
     if dm_cmp.get("available"):
         qc_ex = dm_cmp.get("qc_excluded", {})
         all_os = dm_cmp.get("all_os", {})
+        stat_unit = dm_cmp.get("statistic_unit", "across_genes_cohort_median")
+        stat_note = dm_cmp.get("statistic_unit_note", "")
         lines.extend(
             [
                 "",
-                "#### DepMap 骨肉腫細胞株との発現ランク一致（患者重複除去済み、94共有遺伝子）",
+                f"#### DepMap 骨肉腫細胞株との発現ランク一致（患者重複除去済み、`statistic_unit={stat_unit}`、94共有遺伝子）",
                 "",
+                *( [f"> **統計単位上の注意**: {stat_note}", ""] if stat_note else [] ),
                 _markdown_table(
                     ["ビュー", "TARGET-OS n", "DepMap n", "遺伝子中央値 ρ", "95% CI", "p", "シグネチャ ρ"],
                     [
@@ -3396,7 +3533,11 @@ def run_generate_report(
         patient_cohort_audit, pc_pw_df, pc_sv_df, pc_tme_df
     )
     sl_resistance_section_lines = _build_sl_resistance_report_section(
-        sl_resistance_audit, sl_dep_df, res_crispr_df, res_expr_df
+        sl_resistance_audit,
+        sl_dep_df,
+        res_crispr_df,
+        res_expr_df,
+        fdr_threshold=config.statistics.fdr_threshold,
     )
     pediatric_cohort_section_lines = _build_pediatric_cohort_report_section(
         pediatric_cohort_audit, ped_pw_df, ped_sv_df, ped_tme_df

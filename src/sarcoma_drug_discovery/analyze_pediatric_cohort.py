@@ -42,6 +42,8 @@ from sarcoma_drug_discovery.preprocess import _deduplicate_models
 logger = logging.getLogger(__name__)
 
 DEFAULT_TARGET_OS_FILENAME = "os_target_gdc.tar.gz"
+MIN_CENSORED_SURVIVAL = 5
+MIN_LIVING_TIME_COMPLETENESS = 0.5
 QC_EXCLUDED_OS_MODEL_IDS: tuple[str, ...] = ("ACH-001275",)
 QC_EXCLUDED_OS_REASON = (
     "ACH-001275 (OSA 1777) carries canonical synovial sarcoma fusion SS18::SSX2 "
@@ -107,6 +109,9 @@ _AGE_CENSORING_NOTE = (
 )
 PEDIATRIC_SURVIVAL_OUT_COLS: list[str] = list(SURVIVAL_OUT_COLS) + [
     "n_censored",
+    "n_living",
+    "n_living_with_time",
+    "living_time_completeness",
     "n_living_missing_time",
     "vital_status_n_deceased",
     "vital_status_n_living",
@@ -123,6 +128,17 @@ _NO_CENSORING_SURVIVAL_NOTE = (
     "(only deceased patients carry DAYS_TO_DEATH). Death-only KM/log-rank/Cox PH models have "
     "zero censored survivors and are scientifically invalid, so they are suppressed. "
     "Exploratory binary vital-status differences (Deceased vs Living, no follow-up time) are reported separately."
+)
+_INCOMPLETE_CENSORING_SURVIVAL_NOTE = (
+    "Survival modeling suppressed due to incomplete censoring follow-up: requires BOTH "
+    f"n_censored >= {MIN_CENSORED_SURVIVAL} AND living_time_completeness >= {MIN_LIVING_TIME_COMPLETENESS:.2f}. "
+    "Exploratory binary vital-status differences (Deceased vs Living, no follow-up time) are reported separately."
+)
+_DEPMAP_OS_STAT_UNIT = "across_genes_cohort_median"
+_DEPMAP_OS_STAT_UNIT_NOTE = (
+    "Spearman rho is computed across genes between cohort median expression profiles "
+    "(statistic_unit='across_genes_cohort_median'; e.g., n=94 curated genes). "
+    "It is NOT patient-level reproducibility and does NOT demonstrate disease specificity."
 )
 
 _PLATFORM_RANK_NOTE = (
@@ -296,22 +312,16 @@ def _resolve_age_years(df: pd.DataFrame) -> tuple[pd.Series, pd.Series, dict[str
 
 
 def _populate_os_columns(clin_df: pd.DataFrame) -> pd.DataFrame:
-    """Ensure OS_MONTHS and OS_STATUS exist using GDC days/vital-status fallbacks when needed."""
-    out = clin_df.copy()
-    if "OS_MONTHS" not in out.columns:
-        dtd = pd.to_numeric(out["DAYS_TO_DEATH"], errors="coerce") if "DAYS_TO_DEATH" in out.columns else pd.Series(np.nan, index=out.index)
-        dtlf = (
-            pd.to_numeric(out["DAYS_TO_LAST_FOLLOW_UP"], errors="coerce")
-            if "DAYS_TO_LAST_FOLLOW_UP" in out.columns
-            else (
-                pd.to_numeric(out["DAYS_TO_LAST_FOLLOWUP"], errors="coerce")
-                if "DAYS_TO_LAST_FOLLOWUP" in out.columns
-                else pd.Series(np.nan, index=out.index)
-            )
-        )
-        days = dtd.where(dtd.notna(), dtlf)
-        out["OS_MONTHS"] = days / 30.4375
+    """Ensure OS_MONTHS and OS_STATUS exist using strict status-specific GDC fallbacks.
 
+    - Deceased patients (`event == 1`) ONLY fall back to `DAYS_TO_DEATH / 30.4375`
+      (never to last follow-up columns).
+    - Living patients (`event == 0`) ONLY fall back to last follow-up columns
+      (`DAYS_TO_LAST_FOLLOW_UP` / `DAYS_LAST_FOLLOWUP` / `DAYS_TO_LAST_FOLLOWUP`) / 30.4375
+      (never to `DAYS_TO_DEATH`).
+    - Unknown status or missing status-specific time remains `NaN`.
+    """
+    out = clin_df.copy()
     if "OS_STATUS" not in out.columns and "VITAL_STATUS" in out.columns:
         vs = out["VITAL_STATUS"].astype("object").fillna("").astype(str).str.strip().str.upper()
         out["OS_STATUS"] = np.where(
@@ -319,6 +329,38 @@ def _populate_os_columns(clin_df: pd.DataFrame) -> pd.DataFrame:
             "1:DECEASED",
             np.where(vs.isin({"ALIVE", "LIVING", "0", "0:LIVING"}), "0:LIVING", ""),
         )
+
+    status_num = (
+        out["OS_STATUS"].map(_parse_survival_status)
+        if "OS_STATUS" in out.columns
+        else pd.Series(np.nan, index=out.index, dtype=np.float64)
+    )
+    dtd = (
+        pd.to_numeric(out["DAYS_TO_DEATH"], errors="coerce")
+        if "DAYS_TO_DEATH" in out.columns
+        else pd.Series(np.nan, index=out.index, dtype=np.float64)
+    )
+    fu_col = next(
+        (c for c in ("DAYS_TO_LAST_FOLLOW_UP", "DAYS_LAST_FOLLOWUP", "DAYS_TO_LAST_FOLLOWUP") if c in out.columns),
+        None,
+    )
+    dtlf = (
+        pd.to_numeric(out[fu_col], errors="coerce")
+        if fu_col is not None
+        else pd.Series(np.nan, index=out.index, dtype=np.float64)
+    )
+
+    fallback_months = pd.Series(np.nan, index=out.index, dtype=np.float64)
+    dec_m = status_num == 1.0
+    liv_m = status_num == 0.0
+    fallback_months.loc[dec_m] = dtd.loc[dec_m] / 30.4375
+    fallback_months.loc[liv_m] = dtlf.loc[liv_m] / 30.4375
+
+    if "OS_MONTHS" not in out.columns:
+        out["OS_MONTHS"] = fallback_months
+    else:
+        existing = pd.to_numeric(out["OS_MONTHS"], errors="coerce")
+        out["OS_MONTHS"] = existing.where(existing.notna(), fallback_months)
     return out
 
 
@@ -725,9 +767,15 @@ def compute_pediatric_survival_table(
 
             dec_mask = (status_all == 1.0) & sc.notna()
             liv_mask = (status_all == 0.0) & sc.notna()
-            n_liv_missing_time = int((liv_mask & (~has_valid_time)).sum())
+            n_living = int(liv_mask.sum())
+            has_nonneg_time = time_all.notna() & (time_all >= 0.0)
+            n_living_with_time = int((liv_mask & has_nonneg_time).sum())
+            n_liv_missing_time = int(n_living - n_living_with_time)
+            living_completeness = (
+                float(n_living_with_time / n_living) if n_living > 0 else 0.0
+            )
             vs_n_dec = int(dec_mask.sum())
-            vs_n_liv = int(liv_mask.sum())
+            vs_n_liv = n_living
             vs_diff, vs_lo, vs_hi, vs_p = _welch_diff_ci95(
                 sc[dec_mask].to_numpy(dtype=np.float64),
                 sc[liv_mask].to_numpy(dtype=np.float64),
@@ -738,7 +786,7 @@ def compute_pediatric_survival_table(
                 else ""
             )
 
-            if n_ev >= min_ev and n_cens == 0:
+            if n_cens == 0 and (n_ev >= min_ev or n_liv_missing_time > 0):
                 rows.append(
                     {
                         "endpoint": ep_u,
@@ -751,6 +799,39 @@ def compute_pediatric_survival_table(
                         "n_patients": n_pat,
                         "n_events": n_ev,
                         "n_censored": 0,
+                        "n_living": n_living,
+                        "n_living_with_time": n_living_with_time,
+                        "living_time_completeness": living_completeness,
+                        "n_living_missing_time": n_liv_missing_time,
+                        "vital_status_n_deceased": vs_n_dec,
+                        "vital_status_n_living": vs_n_liv,
+                        "vital_status_diff_z_dec_vs_liv": vs_diff,
+                        "vital_status_ci95_low": vs_lo,
+                        "vital_status_ci95_high": vs_hi,
+                        "vital_status_welch_p": vs_p,
+                        "vital_status_panel_bh_fdr": np.nan,
+                        "vital_status_note": vs_note,
+                        "fdr_scope": "",
+                    }
+                )
+                continue
+
+            if n_cens < MIN_CENSORED_SURVIVAL or living_completeness < MIN_LIVING_TIME_COMPLETENESS:
+                rows.append(
+                    {
+                        "endpoint": ep_u,
+                        "signature": sig_name,
+                        "signature_group": meta["group"],
+                        "status": (
+                            f"invalid_incomplete_censoring_time (n={n_pat}, events={n_ev}, "
+                            f"censored={n_cens}, living_time_completeness={living_completeness:.3f})"
+                        ),
+                        "n_patients": n_pat,
+                        "n_events": n_ev,
+                        "n_censored": n_cens,
+                        "n_living": n_living,
+                        "n_living_with_time": n_living_with_time,
+                        "living_time_completeness": living_completeness,
                         "n_living_missing_time": n_liv_missing_time,
                         "vital_status_n_deceased": vs_n_dec,
                         "vital_status_n_living": vs_n_liv,
@@ -775,6 +856,9 @@ def compute_pediatric_survival_table(
                         "n_patients": n_pat,
                         "n_events": n_ev,
                         "n_censored": n_cens,
+                        "n_living": n_living,
+                        "n_living_with_time": n_living_with_time,
+                        "living_time_completeness": living_completeness,
                         "n_living_missing_time": n_liv_missing_time,
                         "vital_status_n_deceased": vs_n_dec,
                         "vital_status_n_living": vs_n_liv,
@@ -876,6 +960,9 @@ def compute_pediatric_survival_table(
                     "n_patients": n_pat,
                     "n_events": n_ev,
                     "n_censored": n_cens,
+                    "n_living": n_living,
+                    "n_living_with_time": n_living_with_time,
+                    "living_time_completeness": living_completeness,
                     "n_living_missing_time": n_liv_missing_time,
                     "km_n_high": int(hi_m.sum()),
                     "km_events_high": int(s_arr[hi_m].sum()),
@@ -1116,6 +1203,7 @@ def _compute_depmap_os_concordance(
                 "n_excluded_models_present": n_excl_present,
                 "excluded_model_ids": list(excluded_ids),
                 "n_genes": len(genes),
+                "statistic_unit": _DEPMAP_OS_STAT_UNIT,
                 "spearman_rho": None,
                 "ci95_low": None,
                 "ci95_high": None,
@@ -1160,11 +1248,13 @@ def _compute_depmap_os_concordance(
             "n_excluded_models_present": n_excl_present,
             "excluded_model_ids": list(excluded_ids),
             "n_genes": int(n_g),
+            "statistic_unit": _DEPMAP_OS_STAT_UNIT,
             "spearman_rho": round(float(rho), 4) if np.isfinite(rho) else None,
             "ci95_low": round(float(lo), 4) if np.isfinite(lo) else None,
             "ci95_high": round(float(hi), 4) if np.isfinite(hi) else None,
             "p": float(pval) if np.isfinite(pval) else None,
             "signature_mean_spearman_rho": sig_rho,
+            "signature_statistic_unit": "across_signatures_cohort_mean",
             "n_signatures_compared": int(len(t_sig_vals)),
         }
 
@@ -1172,6 +1262,8 @@ def _compute_depmap_os_concordance(
         "available": True,
         "n_shared_genes": len(genes),
         "deduplicated_by_patient": True,
+        "statistic_unit": _DEPMAP_OS_STAT_UNIT,
+        "statistic_unit_note": _DEPMAP_OS_STAT_UNIT_NOTE,
         "qc_excluded_reason": QC_EXCLUDED_OS_REASON,
         "platform_note": "TARGET GDC log2(TPM+1) vs DepMap protein-coding log2(TPM+1); rank correlation only.",
         "qc_excluded": _eval_subset(os_all_models, QC_EXCLUDED_OS_MODEL_IDS),
@@ -1394,10 +1486,16 @@ def plot_pediatric_cohort_summary(
             med_true = float(true_age.median())
             ax_c.axvline(med_true, color="#0b3d91", ls="--", lw=1.3, label=f"True median = {med_true:.1f} yr")
             n_lt18 = int((true_age < 18.0).sum())
+            cens_label = "0 censored living patients"
+            if not survival_df.empty and "n_censored" in survival_df.columns and "living_time_completeness" in survival_df.columns:
+                c0 = int(pd.to_numeric(survival_df["n_censored"], errors="coerce").dropna().iloc[0]) if survival_df["n_censored"].notna().any() else 0
+                comp0 = float(pd.to_numeric(survival_df["living_time_completeness"], errors="coerce").dropna().iloc[0]) if survival_df["living_time_completeness"].notna().any() else 0.0
+                if c0 > 0:
+                    cens_label = f"incomplete censoring\n(n_cens={c0}, compl={comp0:.0%})"
             ax_c.text(
                 0.97,
                 0.95,
-                f"n < 18 yr = {n_lt18}/{len(true_age)}\nKM OS omitted:\n0 censored living patients",
+                f"n < 18 yr = {n_lt18}/{len(true_age)}\nKM OS omitted:\n{cens_label}",
                 transform=ax_c.transAxes,
                 ha="right",
                 va="top",
@@ -1544,6 +1642,7 @@ def run_analyze_pediatric_cohort(config: PipelineConfig, base_dir: Path) -> dict
             "age_censoring_note": _AGE_CENSORING_NOTE,
             "n_pathway_rows": 0,
             "n_survival_rows": 0,
+            "survival_models_run": 0,
             "n_tme_corr_rows": 0,
             "output_files": {
                 "pathway_summary": pw_out.name,
@@ -1577,27 +1676,52 @@ def run_analyze_pediatric_cohort(config: PipelineConfig, base_dir: Path) -> dict
         if t_col in clin_df.columns and s_col in clin_df.columns:
             tv = pd.to_numeric(clin_df[t_col], errors="coerce")
             sv = clin_df[s_col].map(_parse_survival_status)
-            has_t = tv.notna() & (tv > 0.0)
-            m = has_t & sv.isin([0.0, 1.0])
+            has_pos_t = tv.notna() & (tv > 0.0)
+            has_nonneg_t = tv.notna() & (tv >= 0.0)
+            m = has_pos_t & sv.isin([0.0, 1.0])
             n_ev = int((sv[m] == 1.0).sum())
             n_cens = int((sv[m] == 0.0).sum())
-            n_liv_tot = int((sv == 0.0).sum())
+            n_living = int((sv == 0.0).sum())
             n_dec_tot = int((sv == 1.0).sum())
-            n_liv_miss_t = int(((sv == 0.0) & (~has_t)).sum())
+            n_living_with_t = int(((sv == 0.0) & has_nonneg_t).sum())
+            n_liv_miss_t = int(n_living - n_living_with_t)
+            living_completeness = float(n_living_with_t / n_living) if n_living > 0 else 0.0
             n_stat_miss = int((~sv.isin([0.0, 1.0])).sum())
-            censoring_ok = bool(n_cens > 0)
+            censoring_ok = bool(
+                n_cens >= MIN_CENSORED_SURVIVAL and living_completeness >= MIN_LIVING_TIME_COMPLETENESS
+            )
+            n_models_ep = (
+                int(((survival_df["endpoint"] == ep_u) & (survival_df["status"] == "evaluated")).sum())
+                if not survival_df.empty
+                else 0
+            )
+            if n_cens == 0:
+                ep_note: str | None = _NO_CENSORING_SURVIVAL_NOTE
+            elif not censoring_ok:
+                ep_note = _INCOMPLETE_CENSORING_SURVIVAL_NOTE
+            else:
+                ep_note = None
             endpoint_summary[ep_u] = {
                 "n_valid": int(m.sum()),
                 "n_events": n_ev,
                 "n_censored": n_cens,
                 "n_deceased_total": n_dec_tot,
-                "n_living_total": n_liv_tot,
+                "n_living": n_living,
+                "n_living_total": n_living,
+                "n_living_with_time": n_living_with_t,
+                "living_time_completeness": round(living_completeness, 4),
                 "n_living_missing_time": n_liv_miss_t,
                 "n_status_missing": n_stat_miss,
+                "min_censored_required": MIN_CENSORED_SURVIVAL,
+                "min_living_time_completeness_required": MIN_LIVING_TIME_COMPLETENESS,
                 "censoring_ok": censoring_ok,
-                "survival_models_run": bool(censoring_ok and n_ev > 0),
-                "note": None if censoring_ok else _NO_CENSORING_SURVIVAL_NOTE,
+                "survival_models_run": n_models_ep,
+                "note": ep_note,
             }
+
+    total_survival_models_run = (
+        int((survival_df["status"] == "evaluated").sum()) if not survival_df.empty else 0
+    )
 
     audit: dict[str, Any] = {
         "enabled": True,
@@ -1607,6 +1731,7 @@ def run_analyze_pediatric_cohort(config: PipelineConfig, base_dir: Path) -> dict
         "sha256": compute_sha256(tb_path) if tb_path.is_file() else None,
         "load_meta": load_meta,
         "endpoint_summary": endpoint_summary,
+        "survival_models_run": total_survival_models_run,
         "signature_coverage": {
             k: {
                 "n_genes_present": v["n_genes_present"],

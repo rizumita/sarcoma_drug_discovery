@@ -24,6 +24,7 @@ from sarcoma_drug_discovery.analyze_biomarkers import (
     load_omics_gene_matrix,
 )
 from sarcoma_drug_discovery.analyze_confounders import (
+    _reduce_full_rank,
     build_model_covariates,
     compute_proliferation_score,
     fit_ols_hc3_batch,
@@ -42,6 +43,10 @@ from sarcoma_drug_discovery.fetch_data import compute_sha256
 from sarcoma_drug_discovery.preprocess import parse_gene_column
 
 logger = logging.getLogger(__name__)
+
+QC_CONTAMINANT_MODEL_ID = "ACH-001275"
+SMALL_SAMPLE_ALT_THRESHOLD = 8
+HIGH_LEVERAGE_THRESHOLD = 0.8
 
 DEFAULT_FOCAL_PRISM_DRUGS: tuple[str, ...] = (
     "DOXORUBICIN",
@@ -178,6 +183,8 @@ SL_OUT_COLS: list[str] = [
     "adj_se",
     "adj_p",
     "bh_fdr_adj",
+    "max_leverage",
+    "small_sample_hc3_warning",
     "is_common_essential",
     "is_positive_control",
     "positive_control_expected_dir",
@@ -204,6 +211,8 @@ RES_CRISPR_OUT_COLS: list[str] = [
     "subtype_adj_se",
     "subtype_adj_p",
     "bh_fdr_subtype_adj",
+    "max_leverage",
+    "small_sample_hc3_warning",
     "is_common_essential",
     "is_spotlight_gene",
     "selection_reason",
@@ -229,6 +238,8 @@ RES_EXPR_OUT_COLS: list[str] = [
     "subtype_adj_se",
     "subtype_adj_p",
     "bh_fdr_subtype_adj",
+    "max_leverage",
+    "small_sample_hc3_warning",
     "interpretation",
     "fdr_scope",
 ]
@@ -278,6 +289,42 @@ def _sanitize_json_obj(obj: Any) -> Any:
     return str(obj)
 
 
+def _build_fdr_scope_note(n_alt_eval: int, n_drugs_eval: int) -> str:
+    return (
+        "BH-FDR correction is applied strictly per alteration (across genome-wide tested "
+        f"genes within each of the {n_alt_eval} evaluated alterations) for genetic SL, "
+        f"per (screen, drug) across genome-wide tested genes within each of the {n_drugs_eval} "
+        "evaluated focal drugs for resistance CRISPR combinations, and per (screen, drug) "
+        "across the curated marker panel for resistance expression markers. "
+        "Multiple-testing correction is NOT performed cross-panel across alterations or drugs."
+    )
+
+
+def _compute_max_leverage(x_treat: np.ndarray, Z_cov: np.ndarray) -> float:
+    """Compute max diagonal of hat matrix H = X (X^T X)^{-1} X^T matching fit_ols_hc3_batch."""
+    x_vec = np.asarray(x_treat, dtype=np.float64).reshape(-1)
+    n = len(x_vec)
+    if n < 4:
+        return np.nan
+    Z_arr = np.asarray(Z_cov, dtype=np.float64)
+    if Z_arr.ndim == 1:
+        Z_arr = Z_arr[:, None]
+    Z_red = _reduce_full_rank(Z_arr)
+    if Z_red.shape[1] == 0:
+        Z_red = np.ones((n, 1), dtype=np.float64)
+    coef_x, _, _, _ = np.linalg.lstsq(Z_red, x_vec, rcond=None)
+    x_res = x_vec - Z_red @ coef_x
+    if float(np.dot(x_res, x_res)) <= 1e-10:
+        return np.nan
+    X = np.column_stack([x_vec, Z_red])
+    if n - X.shape[1] <= 1:
+        return np.nan
+    Q, _ = np.linalg.qr(X, mode="reduced")
+    h = np.sum(Q * Q, axis=1)
+    max_h = float(np.max(h))
+    return max_h if np.isfinite(max_h) else np.nan
+
+
 def _get_sl_params(config: PipelineConfig) -> dict[str, Any]:
     sub = getattr(config.statistics, "sl_resistance", None)
     b_cfg = config.statistics.biomarkers
@@ -285,6 +332,7 @@ def _get_sl_params(config: PipelineConfig) -> dict[str, Any]:
         "enabled": bool(getattr(sub, "enabled", True)) if sub is not None else True,
         "min_group_size": int(getattr(sub, "min_group_size", b_cfg.min_group_size)),
         "min_corr_samples": int(getattr(sub, "min_corr_samples", b_cfg.min_corr_samples)),
+        "fdr_threshold": float(config.statistics.fdr_threshold),
         "focal_prism_drugs": [
             str(d).strip().upper()
             for d in getattr(sub, "focal_prism_drugs", list(DEFAULT_FOCAL_PRISM_DRUGS))
@@ -454,7 +502,8 @@ def _load_tcga_sarc_median_expr(path: Path | None) -> tuple[dict[str, float], di
     num = num.groupby(level=0).median()
     vals = num.to_numpy(dtype=np.float64)
     vals = np.where(np.isfinite(vals), np.log2(np.clip(vals, 0.0, None) + 1.0), np.nan)
-    with np.errstate(all="ignore"):
+    with warnings.catch_warnings(), np.errstate(all="ignore"):
+        warnings.simplefilter("ignore", RuntimeWarning)
         meds = np.nanmedian(vals, axis=1)
 
     expr_map = {
@@ -521,7 +570,6 @@ def _vectorized_spearman_group(x: np.ndarray, Y: np.ndarray) -> tuple[np.ndarray
     if not np.isfinite(norm_x) or norm_x <= 1e-12:
         return rho_out, p_out
 
-    # Rank each column with average ties (exact match to scipy.stats.spearmanr)
     ry = stats.rankdata(Y, axis=0, method="average")
     ry -= np.mean(ry, axis=0, keepdims=True)
     norm_y = np.sqrt(np.sum(ry * ry, axis=0))
@@ -543,6 +591,30 @@ def _vectorized_spearman_group(x: np.ndarray, Y: np.ndarray) -> tuple[np.ndarray
     return rho_out, p_out
 
 
+def _compute_coamplification_overlap(
+    alt_model_sets: dict[str, set[str]],
+    alt_a: str = "MDM2_amp",
+    alt_b: str = "CDK4_amp",
+) -> dict[str, Any]:
+    set_a = alt_model_sets.get(alt_a, set())
+    set_b = alt_model_sets.get(alt_b, set())
+    shared = sorted(set_a & set_b)
+    union = set_a | set_b
+    jaccard = float(len(shared) / len(union)) if union else None
+    return {
+        f"{alt_a}_vs_{alt_b}": {
+            "alt_a": alt_a,
+            "alt_b": alt_b,
+            "n_mdm2": int(len(set_a)),
+            "n_cdk4": int(len(set_b)),
+            "n_shared": int(len(shared)),
+            "n_union": int(len(union)),
+            "jaccard": jaccard,
+            "shared_model_ids": shared,
+        }
+    }
+
+
 def analyze_genetic_synthetic_lethality(
     crispr_df: pd.DataFrame,
     sarc_ids: list[str],
@@ -557,14 +629,18 @@ def analyze_genetic_synthetic_lethality(
     config: PipelineConfig,
     min_group_size: int,
     top_hits_per_pair: int,
-) -> tuple[pd.DataFrame, dict[str, Any], dict[str, Any]]:
-    """Run genome-wide CRISPR synthetic lethality stratified by genetic alterations."""
+    export_results: bool = True,
+) -> tuple[pd.DataFrame, dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Run genome-wide CRISPR synthetic lethality stratified by genetic alterations.
+
+    Returns (exported_df, alt_audit, pos_ctrl_results, coamp_summary).
+    """
     if crispr_df.empty or not sarc_ids:
-        return pd.DataFrame(columns=SL_OUT_COLS), {}, {}
+        return pd.DataFrame(columns=SL_OUT_COLS), {}, {}, {}
 
     s_ids = [m for m in sarc_ids if m in crispr_df.index]
     if not s_ids:
-        return pd.DataFrame(columns=SL_OUT_COLS), {}, {}
+        return pd.DataFrame(columns=SL_OUT_COLS), {}, {}, {}
 
     genes = np.asarray(crispr_df.columns.astype(str))
     m_genes = len(genes)
@@ -577,10 +653,11 @@ def analyze_genetic_synthetic_lethality(
         and int(np.sum(np.isfinite(prolif_series.reindex(s_ids).to_numpy(dtype=np.float64)))) >= 4
     )
 
-    fdr_thresh = config.statistics.fdr_threshold
+    fdr_thresh = float(config.statistics.fdr_threshold)
     selected_frames: list[pd.DataFrame] = []
     alt_audit: dict[str, Any] = {}
     pos_ctrl_results: dict[str, Any] = {}
+    alt_model_sets: dict[str, set[str]] = {}
 
     for spec in config.statistics.biomarkers.genetic_biomarkers:
         status = build_genetic_biomarker_status(
@@ -593,21 +670,28 @@ def analyze_genetic_synthetic_lethality(
         )
         alt_ids = [m for m in s_ids if status.get(m) is True]
         wt_ids = [m for m in s_ids if status.get(m) is False]
+        alt_model_sets[spec.name] = set(alt_ids)
         uncalled = len(s_ids) - len(alt_ids) - len(wt_ids)
 
         entry: dict[str, Any] = {
             "gene": spec.gene,
             "mode": spec.mode,
+            "fdr_threshold": fdr_thresh,
             "n_alt": int(len(alt_ids)),
             "n_wt": int(len(wt_ids)),
             "n_uncalled": int(uncalled),
             "tested": False,
+            "skip_reason": None,
             "n_genes_tested": 0,
-            "n_fdr05_genome_wide": 0,
-            "n_fdr05_non_ce": 0,
-            "n_fdr05_adj": 0,
-            "n_fdr05_adj_non_ce": 0,
+            "n_gw_fdr_sig": 0,
+            "n_gw_fdr_sig_non_ce": 0,
+            "n_adj_fdr_sig": 0,
+            "n_adj_fdr_sig_non_ce": 0,
             "n_rows_exported": 0,
+            "n_missing_gw_sig": 0,
+            "n_missing_adj_sig": 0,
+            "max_leverage": None,
+            "small_sample_hc3_warning": bool(len(alt_ids) < SMALL_SAMPLE_ALT_THRESHOLD),
             "adj_model_covariates": (
                 "subtype_fixed_effects + proliferation_score (HC3 OLS, singletons dropped)"
                 if has_prolif
@@ -616,13 +700,13 @@ def analyze_genetic_synthetic_lethality(
         }
 
         if len(alt_ids) < min_group_size or len(wt_ids) < min_group_size:
-            logger.info(
-                "SL [%s]: skipped (n_alt=%d, n_wt=%d < min_group_size=%d)",
-                spec.name,
-                len(alt_ids),
-                len(wt_ids),
-                min_group_size,
+            reason = (
+                f"n_alt={len(alt_ids)} < min_group_size={min_group_size}"
+                if len(alt_ids) < min_group_size
+                else f"n_wt={len(wt_ids)} < min_group_size={min_group_size}"
             )
+            entry["skip_reason"] = reason
+            logger.info("SL [%s]: skipped (%s)", spec.name, reason)
             alt_audit[spec.name] = entry
             continue
 
@@ -639,13 +723,12 @@ def analyze_genetic_synthetic_lethality(
 
         Y_alt = Y_full[:n_alt_full, :]
         Y_wt = Y_full[n_alt_full:, :]
-        fin_alt = np.isfinite(Y_alt)
-        fin_wt = np.isfinite(Y_wt)
-        n_alt_g = np.sum(fin_alt, axis=0)
-        n_wt_g = np.sum(fin_wt, axis=0)
+        n_alt_g = np.sum(np.isfinite(Y_alt), axis=0)
+        n_wt_g = np.sum(np.isfinite(Y_wt), axis=0)
         valid_g = (n_alt_g >= min_group_size) & (n_wt_g >= min_group_size)
 
         if not np.any(valid_g):
+            entry["skip_reason"] = "no_genes_meeting_min_group_size"
             alt_audit[spec.name] = entry
             continue
 
@@ -694,6 +777,8 @@ def analyze_genetic_synthetic_lethality(
         adj_beta = np.full(m_genes, np.nan, dtype=np.float64)
         adj_se = np.full(m_genes, np.nan, dtype=np.float64)
         adj_p = np.full(m_genes, np.nan, dtype=np.float64)
+        max_lev = np.full(m_genes, np.nan, dtype=np.float64)
+        hc3_warn = np.zeros(m_genes, dtype=bool)
 
         fin_mat = np.isfinite(Y_full)
         mask_groups: dict[bytes, list[int]] = {}
@@ -711,7 +796,7 @@ def analyze_genetic_synthetic_lethality(
             Y_grp = Y_full[np.ix_(row_mask, idx_arr)]
             mwu_p[idx_arr] = _vectorized_mwu_two_sided(Y_grp[alt_r, :], Y_grp[wt_r, :])
 
-            # Subtype + proliferation-adjusted HC3 OLS (drop singleton subtypes!)
+            # Subtype + proliferation-adjusted HC3 OLS (drop singleton subtypes)
             sub_grp = sub_full[row_mask]
             p_grp = prolif_full[row_mask] if prolif_full is not None else None
             keep_sub, Z_cov, n_sub_kept, n_sing_drop = _build_subtype_design(
@@ -720,6 +805,7 @@ def analyze_genetic_synthetic_lethality(
             adj_n_sub[idx_arr] = n_sub_kept
             adj_n_drop[idx_arr] = n_sing_drop
             if n_sub_kept == 0:
+                hc3_warn[idx_arr] = n_alt_g[idx_arr] < SMALL_SAMPLE_ALT_THRESHOLD
                 continue
             x_adj = x_grp[keep_sub]
             n_a_adj = int(np.sum(x_adj == 1.0))
@@ -728,7 +814,15 @@ def analyze_genetic_synthetic_lethality(
             adj_n_alt[idx_arr] = n_a_adj
             adj_n_wt[idx_arr] = n_w_adj
             if n_a_adj < min_group_size or n_w_adj < min_group_size:
+                hc3_warn[idx_arr] = True
                 continue
+            ml = _compute_max_leverage(x_adj, Z_cov)
+            max_lev[idx_arr] = ml
+            is_warn = bool(
+                n_a_adj < SMALL_SAMPLE_ALT_THRESHOLD
+                or (np.isfinite(ml) and ml > HIGH_LEVERAGE_THRESHOLD)
+            )
+            hc3_warn[idx_arr] = is_warn
             b_arr, s_arr, p_arr = fit_ols_hc3_batch(Y_grp[keep_sub, :], x_adj, Z_cov)
             adj_beta[idx_arr] = b_arr
             adj_se[idx_arr] = s_arr
@@ -737,7 +831,7 @@ def analyze_genetic_synthetic_lethality(
         bh_gw = _bh_adjust(welch_p)
         bh_adj = _bh_adjust(adj_p)
 
-        # Verify positive controls for this alteration on FULL genome-wide stats
+        # Honest split positive-control verification on FULL genome-wide stats
         for (pc_alt, pc_gene), exp_dir in POSITIVE_CONTROL_EXPECTATIONS.items():
             if pc_alt != spec.name:
                 continue
@@ -749,19 +843,29 @@ def analyze_genetic_synthetic_lethality(
                     "gene": pc_gene,
                     "expected_direction": exp_dir,
                     "present": False,
-                    "passed": False,
+                    "direction_concordant_unadj": None,
+                    "unadj_p_lt_005": None,
+                    "direction_concordant_adj": None,
+                    "adj_p_lt_005": None,
                 }
                 continue
             md = float(mean_diff[j])
-            passed = bool(
+            wp = float(welch_p[j]) if np.isfinite(welch_p[j]) else None
+            ab = float(adj_beta[j]) if np.isfinite(adj_beta[j]) else None
+            ap = float(adj_p[j]) if np.isfinite(adj_p[j]) else None
+            dir_unadj = bool(
                 np.isfinite(md) and ((md < 0.0) if exp_dir == "negative" else (md > 0.0))
+            )
+            dir_adj = (
+                bool((ab < 0.0) if exp_dir == "negative" else (ab > 0.0))
+                if ab is not None
+                else None
             )
             pos_ctrl_results[key] = {
                 "alteration": pc_alt,
                 "gene": pc_gene,
                 "expected_direction": exp_dir,
                 "present": True,
-                "passed": passed,
                 "n_alt": int(n_alt_g[j]),
                 "n_wt": int(n_wt_g[j]),
                 "mean_alt": float(mean_alt[j]) if np.isfinite(mean_alt[j]) else None,
@@ -769,12 +873,23 @@ def analyze_genetic_synthetic_lethality(
                 "mean_diff": md if np.isfinite(md) else None,
                 "ci95_low": float(ci_lo[j]) if np.isfinite(ci_lo[j]) else None,
                 "ci95_high": float(ci_hi[j]) if np.isfinite(ci_hi[j]) else None,
-                "welch_p": float(welch_p[j]) if np.isfinite(welch_p[j]) else None,
+                "unadj_p": wp,
+                "welch_p": wp,
                 "mwu_p": float(mwu_p[j]) if np.isfinite(mwu_p[j]) else None,
                 "bh_fdr_genome_wide": float(bh_gw[j]) if np.isfinite(bh_gw[j]) else None,
-                "adj_beta": float(adj_beta[j]) if np.isfinite(adj_beta[j]) else None,
-                "adj_p": float(adj_p[j]) if np.isfinite(adj_p[j]) else None,
+                "direction_concordant_unadj": dir_unadj,
+                "unadj_p_lt_005": bool(wp < 0.05) if wp is not None else None,
+                "adj_n": int(adj_n[j]),
+                "adj_n_alt": int(adj_n_alt[j]),
+                "adj_n_wt": int(adj_n_wt[j]),
+                "adj_beta": ab,
+                "adj_se": float(adj_se[j]) if np.isfinite(adj_se[j]) else None,
+                "adj_p": ap,
                 "bh_fdr_adj": float(bh_adj[j]) if np.isfinite(bh_adj[j]) else None,
+                "direction_concordant_adj": dir_adj,
+                "adj_p_lt_005": bool(ap < 0.05) if ap is not None else None,
+                "max_leverage": float(max_lev[j]) if np.isfinite(max_lev[j]) else None,
+                "small_sample_hc3_warning": bool(hc3_warn[j]),
             }
 
         tested_idx = np.flatnonzero(valid_g)
@@ -803,6 +918,8 @@ def analyze_genetic_synthetic_lethality(
                 "adj_se": adj_se[tested_idx],
                 "adj_p": adj_p[tested_idx],
                 "bh_fdr_adj": bh_adj[tested_idx],
+                "max_leverage": max_lev[tested_idx],
+                "small_sample_hc3_warning": hc3_warn[tested_idx],
                 "is_common_essential": is_ce_arr[tested_idx],
                 "is_positive_control": [
                     (spec.name, g) in POSITIVE_CONTROL_EXPECTATIONS for g in genes[tested_idx]
@@ -812,70 +929,110 @@ def analyze_genetic_synthetic_lethality(
                     for g in genes[tested_idx]
                 ],
                 "tcga_sarc_median_log2_rsem": tcga_arr[tested_idx],
-                "fdr_scope": f"genome_wide_within_{spec.name} (n_genes={len(tested_idx)})",
+                "fdr_scope": (
+                    f"per_alteration_genome_wide:{spec.name} "
+                    f"(n_genes={len(tested_idx)}; not cross-alteration)"
+                ),
             }
         )
-
-        # Select top N negative + top N positive + positive controls
-        reasons: dict[int, list[str]] = {}
-        neg_sub = df_full[df_full["mean_diff"] < 0.0].sort_values(
-            by=["welch_p", "mean_diff", "gene"], ascending=[True, True, True], na_position="last"
-        )
-        for idx in neg_sub.head(top_hits_per_pair).index:
-            reasons.setdefault(int(idx), []).append("top_negative")
-
-        pos_sub = df_full[df_full["mean_diff"] > 0.0].sort_values(
-            by=["welch_p", "mean_diff", "gene"], ascending=[True, False, True], na_position="last"
-        )
-        for idx in pos_sub.head(top_hits_per_pair).index:
-            reasons.setdefault(int(idx), []).append("top_positive")
-
-        for idx in df_full[df_full["is_positive_control"]].index:
-            reasons.setdefault(int(idx), []).append("positive_control")
-
-        keep_idx = sorted(reasons.keys())
-        df_sel = df_full.loc[keep_idx].copy()
-        df_sel["selection_reason"] = [",".join(reasons[int(i)]) for i in keep_idx]
-        df_sel = df_sel.sort_values(
-            by=["is_positive_control", "welch_p", "mean_diff"],
-            ascending=[False, True, True],
-            na_position="last",
-        ).reset_index(drop=True)
-        selected_frames.append(df_sel)
 
         fdr_gw_sig = (df_full["bh_fdr_genome_wide"] < fdr_thresh).fillna(False)
         fdr_adj_sig = (df_full["bh_fdr_adj"] < fdr_thresh).fillna(False)
         non_ce = ~df_full["is_common_essential"]
+        fin_lev = df_full["max_leverage"].dropna()
+        max_lev_summary = float(fin_lev.max()) if not fin_lev.empty else None
+        warn_summary = bool(df_full["small_sample_hc3_warning"].any())
+
+        if export_results:
+            # P1-1: Export ALL gw_fdr and adj_fdr significant hits + top N unadj neg/pos + PCs
+            reasons: dict[int, list[str]] = {}
+
+            def _tag(indices: Sequence[int], label: str) -> None:
+                for idx in indices:
+                    ii = int(idx)
+                    lst = reasons.setdefault(ii, [])
+                    if label not in lst:
+                        lst.append(label)
+
+            _tag(df_full.index[fdr_gw_sig].tolist(), "gw_fdr")
+            _tag(df_full.index[fdr_adj_sig].tolist(), "adj_fdr")
+
+            neg_sub = df_full[df_full["mean_diff"] < 0.0].sort_values(
+                by=["welch_p", "mean_diff", "gene"], ascending=[True, True, True], na_position="last"
+            )
+            _tag(neg_sub.head(top_hits_per_pair).index.tolist(), "top_unadj_neg")
+
+            pos_sub = df_full[df_full["mean_diff"] > 0.0].sort_values(
+                by=["welch_p", "mean_diff", "gene"], ascending=[True, False, True], na_position="last"
+            )
+            _tag(pos_sub.head(top_hits_per_pair).index.tolist(), "top_unadj_pos")
+
+            _tag(df_full.index[df_full["is_positive_control"]].tolist(), "positive_control")
+
+            keep_idx = sorted(reasons.keys())
+            df_sel = df_full.loc[keep_idx].copy()
+            df_sel["selection_reason"] = [";".join(reasons[int(i)]) for i in keep_idx]
+            df_sel = df_sel.sort_values(
+                by=["is_positive_control", "bh_fdr_adj", "bh_fdr_genome_wide", "welch_p", "mean_diff"],
+                ascending=[False, True, True, True, True],
+                na_position="last",
+            ).reset_index(drop=True)
+            selected_frames.append(df_sel)
+
+            exported_genes = set(df_sel["gene"].tolist())
+            gw_sig_genes = set(df_full.loc[fdr_gw_sig, "gene"].tolist())
+            adj_sig_genes = set(df_full.loc[fdr_adj_sig, "gene"].tolist())
+            n_missing_gw = len(gw_sig_genes - exported_genes)
+            n_missing_adj = len(adj_sig_genes - exported_genes)
+            n_exported = int(len(df_sel))
+        else:
+            n_exported = 0
+            n_missing_gw = 0
+            n_missing_adj = 0
+
         entry.update(
             {
                 "tested": True,
                 "n_genes_tested": int(len(df_full)),
-                "n_fdr05_genome_wide": int(fdr_gw_sig.sum()),
-                "n_fdr05_non_ce": int((fdr_gw_sig & non_ce).sum()),
-                "n_fdr05_adj": int(fdr_adj_sig.sum()),
-                "n_fdr05_adj_non_ce": int((fdr_adj_sig & non_ce).sum()),
-                "n_rows_exported": int(len(df_sel)),
+                "n_gw_fdr_sig": int(fdr_gw_sig.sum()),
+                "n_gw_fdr_sig_non_ce": int((fdr_gw_sig & non_ce).sum()),
+                "n_adj_fdr_sig": int(fdr_adj_sig.sum()),
+                "n_adj_fdr_sig_non_ce": int((fdr_adj_sig & non_ce).sum()),
+                "n_rows_exported": n_exported,
+                "n_missing_gw_sig": int(n_missing_gw),
+                "n_missing_adj_sig": int(n_missing_adj),
+                "max_leverage": max_lev_summary,
+                "small_sample_hc3_warning": warn_summary,
             }
         )
         alt_audit[spec.name] = entry
-        logger.info(
-            "SL [%s]: alt=%d wt=%d tested=%d FDR<0.05=%d (non-CE=%d) adj_FDR<0.05=%d exported=%d",
-            spec.name,
-            len(alt_ids),
-            len(wt_ids),
-            len(df_full),
-            entry["n_fdr05_genome_wide"],
-            entry["n_fdr05_non_ce"],
-            entry["n_fdr05_adj"],
-            entry["n_rows_exported"],
-        )
+        if export_results:
+            logger.info(
+                "SL [%s]: alt=%d wt=%d tested=%d gw_FDR<%.3g=%d (non-CE=%d) adj_FDR<%.3g=%d "
+                "max_lev=%s warn=%s exported=%d (missing_gw=%d, missing_adj=%d)",
+                spec.name,
+                len(alt_ids),
+                len(wt_ids),
+                len(df_full),
+                fdr_thresh,
+                entry["n_gw_fdr_sig"],
+                entry["n_gw_fdr_sig_non_ce"],
+                fdr_thresh,
+                entry["n_adj_fdr_sig"],
+                f"{max_lev_summary:.3f}" if max_lev_summary is not None else "NA",
+                warn_summary,
+                n_exported,
+                n_missing_gw,
+                n_missing_adj,
+            )
 
+    coamp_summary = _compute_coamplification_overlap(alt_model_sets)
     out_df = (
         pd.concat(selected_frames, ignore_index=True)[SL_OUT_COLS]
         if selected_frames
         else pd.DataFrame(columns=SL_OUT_COLS)
     )
-    return _sanitize_df_no_inf(out_df), alt_audit, pos_ctrl_results
+    return _sanitize_df_no_inf(out_df), alt_audit, pos_ctrl_results, coamp_summary
 
 
 def _load_prism_focal_matrix(
@@ -1020,13 +1177,14 @@ def analyze_resistance_crispr_and_expression(
     config: PipelineConfig,
     min_corr_samples: int,
     top_hits_per_pair: int,
+    export_results: bool = True,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
     """Correlate focal drug resistance metrics with genome-wide CRISPR and curated mRNA."""
     crispr_chunks: list[pd.DataFrame] = []
     expr_chunks: list[pd.DataFrame] = []
     drug_audit: dict[str, Any] = {}
     spotlight_set = set(RESISTANCE_CRISPR_SPOTLIGHT_GENES)
-    fdr_thresh = config.statistics.fdr_threshold
+    fdr_thresh = float(config.statistics.fdr_threshold)
 
     genes = np.asarray(crispr_df.columns.astype(str)) if not crispr_df.empty else np.empty(0, dtype=str)
     m_genes = len(genes)
@@ -1055,17 +1213,29 @@ def analyze_resistance_crispr_and_expression(
                 "screen": screen,
                 "drug_name": drug,
                 "drug_metric": metric_label,
+                "fdr_threshold": fdr_thresh,
                 "crispr_n_overlap": 0,
                 "crispr_tested": False,
                 "crispr_n_genes_tested": 0,
-                "crispr_n_fdr05_genome_wide": 0,
-                "crispr_n_fdr05_neg_non_ce": 0,
-                "crispr_n_fdr05_subtype_adj": 0,
+                "crispr_n_gw_fdr_sig": 0,
+                "crispr_n_gw_fdr_sig_neg_non_ce": 0,
+                "crispr_n_adj_fdr_sig": 0,
                 "crispr_n_rows_exported": 0,
+                "crispr_n_missing_gw_sig": 0,
+                "crispr_n_missing_adj_sig": 0,
+                "crispr_max_leverage": None,
+                "crispr_small_sample_hc3_warning": False,
+                "crispr_min_subtype_adj_fdr_among_gw_sig": None,
                 "expr_n_overlap": 0,
                 "expr_tested": False,
                 "expr_n_markers_tested": 0,
-                "expr_n_fdr05_panel": 0,
+                "expr_n_panel_fdr_sig": 0,
+                "expr_n_adj_fdr_sig": 0,
+                "expr_n_rows_exported": 0,
+                "expr_n_missing_panel_sig": 0,
+                "expr_n_missing_adj_sig": 0,
+                "expr_max_leverage": None,
+                "expr_min_subtype_adj_fdr": None,
             }
 
             # --- Part 2A: Genome-wide CRISPR collateral sensitivity ---
@@ -1086,6 +1256,8 @@ def analyze_resistance_crispr_and_expression(
                     adj_beta = np.full(m_genes, np.nan, dtype=np.float64)
                     adj_se = np.full(m_genes, np.nan, dtype=np.float64)
                     adj_p = np.full(m_genes, np.nan, dtype=np.float64)
+                    max_lev = np.full(m_genes, np.nan, dtype=np.float64)
+                    hc3_warn = np.zeros(m_genes, dtype=bool)
 
                     fin_mat = np.isfinite(Y_full)
                     n_fin_g = np.sum(fin_mat, axis=0)
@@ -1111,11 +1283,19 @@ def analyze_resistance_crispr_and_expression(
                         adj_n_sub[idx_arr] = n_sub_k
                         adj_n_drop[idx_arr] = n_drop
                         if n_sub_k == 0 or int(np.sum(keep_sub)) < min_corr_samples:
+                            hc3_warn[idx_arr] = int(np.sum(keep_sub)) < SMALL_SAMPLE_ALT_THRESHOLD
                             continue
                         x_adj = x_grp[keep_sub]
                         if np.ptp(x_adj) <= 1e-12:
                             continue
-                        adj_n[idx_arr] = int(len(x_adj))
+                        n_a = int(len(x_adj))
+                        adj_n[idx_arr] = n_a
+                        ml = _compute_max_leverage(x_adj, Z_cov)
+                        max_lev[idx_arr] = ml
+                        hc3_warn[idx_arr] = bool(
+                            n_a < SMALL_SAMPLE_ALT_THRESHOLD
+                            or (np.isfinite(ml) and ml > HIGH_LEVERAGE_THRESHOLD)
+                        )
                         b_g, s_g, pa_g = fit_ols_hc3_batch(Y_grp[keep_sub, :], x_adj, Z_cov)
                         adj_beta[idx_arr] = b_g
                         adj_se[idx_arr] = s_g
@@ -1147,55 +1327,99 @@ def analyze_resistance_crispr_and_expression(
                                 "subtype_adj_se": adj_se[t_idx],
                                 "subtype_adj_p": adj_p[t_idx],
                                 "bh_fdr_subtype_adj": bh_adj[t_idx],
+                                "max_leverage": max_lev[t_idx],
+                                "small_sample_hc3_warning": hc3_warn[t_idx],
                                 "is_common_essential": is_ce_arr[t_idx],
                                 "is_spotlight_gene": is_spot_arr[t_idx],
-                                "interpretation": [_interpret_crispr_rho(float(v)) for v in rho_arr[t_idx]],
-                                "fdr_scope": f"genome_wide_within_{screen}_{drug} (n_genes={len(t_idx)})",
+                                "interpretation": [
+                                    _interpret_crispr_rho(float(v)) for v in rho_arr[t_idx]
+                                ],
+                                "fdr_scope": (
+                                    f"per_drug_genome_wide:{screen}:{drug} "
+                                    f"(n_genes={len(t_idx)}; not cross-drug)"
+                                ),
                             }
                         )
 
-                        reasons: dict[int, list[str]] = {}
-                        neg_s = df_full[df_full["spearman_rho"] < 0.0].sort_values(
-                            by=["spearman_p", "spearman_rho", "gene"],
-                            ascending=[True, True, True],
-                            na_position="last",
-                        )
-                        for idx in neg_s.head(top_hits_per_pair).index:
-                            reasons.setdefault(int(idx), []).append("top_negative")
-
-                        pos_s = df_full[df_full["spearman_rho"] > 0.0].sort_values(
-                            by=["spearman_p", "spearman_rho", "gene"],
-                            ascending=[True, False, True],
-                            na_position="last",
-                        )
-                        for idx in pos_s.head(top_hits_per_pair).index:
-                            reasons.setdefault(int(idx), []).append("top_positive")
-
-                        for idx in df_full[df_full["is_spotlight_gene"]].index:
-                            reasons.setdefault(int(idx), []).append("spotlight")
-
-                        keep_idx = sorted(reasons.keys())
-                        df_sel = df_full.loc[keep_idx].copy()
-                        df_sel["selection_reason"] = [",".join(reasons[int(i)]) for i in keep_idx]
-                        df_sel = df_sel.sort_values(
-                            by=["spearman_p", "spearman_rho"],
-                            ascending=[True, True],
-                            na_position="last",
-                        ).reset_index(drop=True)
-                        crispr_chunks.append(df_sel)
-
                         fdr_sig = (df_full["bh_fdr_genome_wide"] < fdr_thresh).fillna(False)
                         adj_sig = (df_full["bh_fdr_subtype_adj"] < fdr_thresh).fillna(False)
+                        fin_lev = df_full["max_leverage"].dropna()
+                        max_lev_val = float(fin_lev.max()) if not fin_lev.empty else None
+                        gw_adj_fdrs = df_full.loc[fdr_sig, "bh_fdr_subtype_adj"].dropna()
+                        min_adj_among_gw = float(gw_adj_fdrs.min()) if not gw_adj_fdrs.empty else None
+
+                        if export_results:
+                            # P1-1: Export ALL gw_fdr and adj_fdr significant hits + top N unadj + spotlight
+                            reasons: dict[int, list[str]] = {}
+
+                            def _tag_c(indices: Sequence[int], label: str) -> None:
+                                for idx in indices:
+                                    ii = int(idx)
+                                    lst = reasons.setdefault(ii, [])
+                                    if label not in lst:
+                                        lst.append(label)
+
+                            _tag_c(df_full.index[fdr_sig].tolist(), "gw_fdr")
+                            _tag_c(df_full.index[adj_sig].tolist(), "adj_fdr")
+
+                            neg_s = df_full[df_full["spearman_rho"] < 0.0].sort_values(
+                                by=["spearman_p", "spearman_rho", "gene"],
+                                ascending=[True, True, True],
+                                na_position="last",
+                            )
+                            _tag_c(neg_s.head(top_hits_per_pair).index.tolist(), "top_unadj_neg")
+
+                            pos_s = df_full[df_full["spearman_rho"] > 0.0].sort_values(
+                                by=["spearman_p", "spearman_rho", "gene"],
+                                ascending=[True, False, True],
+                                na_position="last",
+                            )
+                            _tag_c(pos_s.head(top_hits_per_pair).index.tolist(), "top_unadj_pos")
+
+                            _tag_c(df_full.index[df_full["is_spotlight_gene"]].tolist(), "spotlight")
+
+                            keep_idx = sorted(reasons.keys())
+                            df_sel = df_full.loc[keep_idx].copy()
+                            df_sel["selection_reason"] = [";".join(reasons[int(i)]) for i in keep_idx]
+                            df_sel = df_sel.sort_values(
+                                by=["bh_fdr_subtype_adj", "bh_fdr_genome_wide", "spearman_p", "spearman_rho"],
+                                ascending=[True, True, True, True],
+                                na_position="last",
+                            ).reset_index(drop=True)
+                            crispr_chunks.append(df_sel)
+
+                            exported_g = set(df_sel["gene"].tolist())
+                            gw_g = set(df_full.loc[fdr_sig, "gene"].tolist())
+                            adj_g = set(df_full.loc[adj_sig, "gene"].tolist())
+                            n_exported = int(len(df_sel))
+                            n_miss_gw = len(gw_g - exported_g)
+                            n_miss_adj = len(adj_g - exported_g)
+                        else:
+                            n_exported = 0
+                            n_miss_gw = 0
+                            n_miss_adj = 0
+
                         d_entry.update(
                             {
                                 "crispr_tested": True,
                                 "crispr_n_genes_tested": int(len(df_full)),
-                                "crispr_n_fdr05_genome_wide": int(fdr_sig.sum()),
-                                "crispr_n_fdr05_neg_non_ce": int(
-                                    (fdr_sig & (df_full["spearman_rho"] < 0.0) & (~df_full["is_common_essential"])).sum()
+                                "crispr_n_gw_fdr_sig": int(fdr_sig.sum()),
+                                "crispr_n_gw_fdr_sig_neg_non_ce": int(
+                                    (
+                                        fdr_sig
+                                        & (df_full["spearman_rho"] < 0.0)
+                                        & (~df_full["is_common_essential"])
+                                    ).sum()
                                 ),
-                                "crispr_n_fdr05_subtype_adj": int(adj_sig.sum()),
-                                "crispr_n_rows_exported": int(len(df_sel)),
+                                "crispr_n_adj_fdr_sig": int(adj_sig.sum()),
+                                "crispr_n_rows_exported": n_exported,
+                                "crispr_n_missing_gw_sig": int(n_miss_gw),
+                                "crispr_n_missing_adj_sig": int(n_miss_adj),
+                                "crispr_max_leverage": max_lev_val,
+                                "crispr_small_sample_hc3_warning": bool(
+                                    df_full["small_sample_hc3_warning"].any()
+                                ),
+                                "crispr_min_subtype_adj_fdr_among_gw_sig": min_adj_among_gw,
                             }
                         )
 
@@ -1229,9 +1453,15 @@ def analyze_resistance_crispr_and_expression(
                             sub_e[mask], prolif=None
                         )
                         s_n = 0
-                        sb = sse = sp_adj = np.nan
+                        sb = sse = sp_adj = ml = np.nan
+                        warn_e = False
                         if n_sub_k > 0 and int(np.sum(keep_sub)) >= min_corr_samples and np.ptp(xv[keep_sub]) > 1e-12:
                             s_n = int(np.sum(keep_sub))
+                            ml = _compute_max_leverage(xv[keep_sub], Z_cov)
+                            warn_e = bool(
+                                s_n < SMALL_SAMPLE_ALT_THRESHOLD
+                                or (np.isfinite(ml) and ml > HIGH_LEVERAGE_THRESHOLD)
+                            )
                             b_a, se_a, p_a = fit_ols_hc3_batch(
                                 yv[keep_sub][:, None], xv[keep_sub], Z_cov
                             )
@@ -1254,6 +1484,8 @@ def analyze_resistance_crispr_and_expression(
                                 "subtype_adj_beta": sb,
                                 "subtype_adj_se": sse,
                                 "subtype_adj_p": sp_adj,
+                                "max_leverage": ml,
+                                "small_sample_hc3_warning": warn_e,
                                 "interpretation": _interpret_expr_rho(rho),
                             }
                         )
@@ -1264,31 +1496,50 @@ def analyze_resistance_crispr_and_expression(
                         df_e["bh_fdr_subtype_adj"] = _bh_adjust(
                             df_e["subtype_adj_p"].to_numpy(dtype=np.float64)
                         )
-                        df_e["fdr_scope"] = f"panel_within_{screen}_{drug} (n_markers={len(df_e)})"
+                        df_e["fdr_scope"] = (
+                            f"per_drug_panel:{screen}:{drug} "
+                            f"(n_markers={len(df_e)}; not cross-drug)"
+                        )
                         df_e = df_e.sort_values(
                             by=["spearman_p", "marker_gene"], ascending=[True, True], na_position="last"
                         ).reset_index(drop=True)
-                        expr_chunks.append(df_e)
+                        if export_results:
+                            expr_chunks.append(df_e)
+                        p_sig = (df_e["bh_fdr_panel"] < fdr_thresh).fillna(False)
+                        ea_sig = (df_e["bh_fdr_subtype_adj"] < fdr_thresh).fillna(False)
+                        e_lev = df_e["max_leverage"].dropna()
+                        e_adj_fdr = df_e["bh_fdr_subtype_adj"].dropna()
                         d_entry.update(
                             {
                                 "expr_tested": True,
                                 "expr_n_markers_tested": int(len(df_e)),
-                                "expr_n_fdr05_panel": int(
-                                    (df_e["bh_fdr_panel"] < fdr_thresh).fillna(False).sum()
-                                ),
+                                "expr_n_panel_fdr_sig": int(p_sig.sum()),
+                                "expr_n_adj_fdr_sig": int(ea_sig.sum()),
+                                "expr_n_rows_exported": int(len(df_e)) if export_results else 0,
+                                "expr_n_missing_panel_sig": 0,
+                                "expr_n_missing_adj_sig": 0,
+                                "expr_max_leverage": float(e_lev.max()) if not e_lev.empty else None,
+                                "expr_min_subtype_adj_fdr": float(e_adj_fdr.min()) if not e_adj_fdr.empty else None,
                             }
                         )
 
             drug_audit[drug_key] = d_entry
-            logger.info(
-                "Resistance [%s]: crispr_n=%d (FDR<0.05=%d, neg_nonCE=%d) expr_n=%d (panel_FDR<0.05=%d)",
-                drug_key,
-                d_entry["crispr_n_overlap"],
-                d_entry["crispr_n_fdr05_genome_wide"],
-                d_entry["crispr_n_fdr05_neg_non_ce"],
-                d_entry["expr_n_overlap"],
-                d_entry["expr_n_fdr05_panel"],
-            )
+            if export_results:
+                logger.info(
+                    "Resistance [%s]: crispr_n=%d (gw_FDR<%.3g=%d, neg_nonCE=%d, adj_FDR=%d, "
+                    "exported=%d, missing_gw=%d, missing_adj=%d) expr_n=%d (panel_FDR=%d)",
+                    drug_key,
+                    d_entry["crispr_n_overlap"],
+                    fdr_thresh,
+                    d_entry["crispr_n_gw_fdr_sig"],
+                    d_entry["crispr_n_gw_fdr_sig_neg_non_ce"],
+                    d_entry["crispr_n_adj_fdr_sig"],
+                    d_entry["crispr_n_rows_exported"],
+                    d_entry["crispr_n_missing_gw_sig"],
+                    d_entry["crispr_n_missing_adj_sig"],
+                    d_entry["expr_n_overlap"],
+                    d_entry["expr_n_panel_fdr_sig"],
+                )
 
     crispr_out = (
         pd.concat(crispr_chunks, ignore_index=True)[RES_CRISPR_OUT_COLS]
@@ -1303,10 +1554,145 @@ def analyze_resistance_crispr_and_expression(
     return _sanitize_df_no_inf(crispr_out), _sanitize_df_no_inf(expr_out), drug_audit
 
 
+def _compute_qc_excluded_sensitivity(
+    crispr_df: pd.DataFrame,
+    crispr_sarc_ids: list[str],
+    screen_tables: list[dict[str, Any]],
+    expr_df: pd.DataFrame | None,
+    subtype_map: dict[str, str],
+    prolif_series: pd.Series | None,
+    *,
+    mut_damaging_df: pd.DataFrame | None,
+    mut_hotspot_df: pd.DataFrame | None,
+    cn_df: pd.DataFrame | None,
+    common_essentials: set[str],
+    tcga_median_map: dict[str, float],
+    config: PipelineConfig,
+    min_group_size: int,
+    min_corr_samples: int,
+    top_hits_per_pair: int,
+    baseline_alt_audit: dict[str, Any],
+    baseline_drug_audit: dict[str, Any],
+    excluded_id: str = QC_CONTAMINANT_MODEL_ID,
+) -> dict[str, Any]:
+    """Summarize SL and drug-resistance sensitivity excluding ACH-001275 (OSA 1777)."""
+    in_crispr = excluded_id in set(crispr_sarc_ids)
+    in_screens: dict[str, list[str]] = {}
+    for tbl in screen_tables:
+        mat: pd.DataFrame = tbl["matrix"]
+        if not mat.empty and excluded_id in mat.index:
+            present_drugs = [
+                d for d in mat.columns.tolist() if pd.notna(pd.to_numeric(mat.at[excluded_id, d], errors="coerce"))
+            ]
+            if present_drugs:
+                in_screens[str(tbl["screen"])] = present_drugs
+
+    summary: dict[str, Any] = {
+        "excluded_model_id": excluded_id,
+        "excluded_note": (
+            "OSA 1777 is labeled Osteosarcoma in DepMap Model.csv but carries canonical "
+            "SS18::SSX2 synovial sarcoma fusion."
+        ),
+        "present_in_crispr_pan_sarcoma": bool(in_crispr),
+        "present_in_drug_screens": in_screens,
+        "sl_alterations_with_change": {},
+        "positive_controls_qc_excluded": {},
+        "drug_resistance_affected_drugs": {},
+    }
+
+    if not in_crispr and not in_screens:
+        summary["note"] = f"{excluded_id} not present in SL or resistance cohorts; results identical."
+        return summary
+
+    qc_crispr_ids = [m for m in crispr_sarc_ids if m != excluded_id]
+    if in_crispr:
+        _, qc_alt_audit, qc_pc, _ = analyze_genetic_synthetic_lethality(
+            crispr_df,
+            qc_crispr_ids,
+            subtype_map,
+            prolif_series,
+            mut_damaging_df=mut_damaging_df,
+            mut_hotspot_df=mut_hotspot_df,
+            cn_df=cn_df,
+            common_essentials=common_essentials,
+            tcga_median_map=tcga_median_map,
+            config=config,
+            min_group_size=min_group_size,
+            top_hits_per_pair=top_hits_per_pair,
+            export_results=False,
+        )
+        summary["positive_controls_qc_excluded"] = qc_pc
+        for alt_name, base_e in baseline_alt_audit.items():
+            qc_e = qc_alt_audit.get(alt_name, {})
+            if not qc_e:
+                continue
+            if (
+                qc_e.get("n_alt") != base_e.get("n_alt")
+                or qc_e.get("n_wt") != base_e.get("n_wt")
+                or qc_e.get("n_gw_fdr_sig") != base_e.get("n_gw_fdr_sig")
+                or qc_e.get("n_adj_fdr_sig") != base_e.get("n_adj_fdr_sig")
+            ):
+                summary["sl_alterations_with_change"][alt_name] = {
+                    "base_n_alt": base_e.get("n_alt"),
+                    "qc_n_alt": qc_e.get("n_alt"),
+                    "base_n_wt": base_e.get("n_wt"),
+                    "qc_n_wt": qc_e.get("n_wt"),
+                    "base_n_gw_fdr_sig": base_e.get("n_gw_fdr_sig"),
+                    "qc_n_gw_fdr_sig": qc_e.get("n_gw_fdr_sig"),
+                    "base_n_adj_fdr_sig": base_e.get("n_adj_fdr_sig"),
+                    "qc_n_adj_fdr_sig": qc_e.get("n_adj_fdr_sig"),
+                }
+
+    # Re-run resistance only for screens/drugs where ACH-001275 appears
+    affected_tables: list[dict[str, Any]] = []
+    for tbl in screen_tables:
+        scr = str(tbl["screen"])
+        drugs = in_screens.get(scr, [])
+        if not drugs:
+            continue
+        mat_qc = tbl["matrix"].drop(index=[excluded_id], errors="ignore")[drugs].copy()
+        sarc_qc = [m for m in tbl["sarc_ids"] if m != excluded_id]
+        affected_tables.append(
+            {"screen": scr, "metric": tbl["metric"], "matrix": mat_qc, "sarc_ids": sarc_qc}
+        )
+
+    if affected_tables:
+        _, _, qc_drug_audit = analyze_resistance_crispr_and_expression(
+            affected_tables,
+            crispr_df,
+            qc_crispr_ids,
+            expr_df,
+            subtype_map,
+            common_essentials,
+            config,
+            min_corr_samples=min_corr_samples,
+            top_hits_per_pair=top_hits_per_pair,
+            export_results=False,
+        )
+        for d_key, qc_d in qc_drug_audit.items():
+            base_d = baseline_drug_audit.get(d_key, {})
+            summary["drug_resistance_affected_drugs"][d_key] = {
+                "base_crispr_n": base_d.get("crispr_n_overlap"),
+                "qc_crispr_n": qc_d.get("crispr_n_overlap"),
+                "base_crispr_n_gw_fdr_sig": base_d.get("crispr_n_gw_fdr_sig"),
+                "qc_crispr_n_gw_fdr_sig": qc_d.get("crispr_n_gw_fdr_sig"),
+                "base_crispr_n_adj_fdr_sig": base_d.get("crispr_n_adj_fdr_sig"),
+                "qc_crispr_n_adj_fdr_sig": qc_d.get("crispr_n_adj_fdr_sig"),
+                "base_expr_n": base_d.get("expr_n_overlap"),
+                "qc_expr_n": qc_d.get("expr_n_overlap"),
+                "base_expr_n_panel_fdr_sig": base_d.get("expr_n_panel_fdr_sig"),
+                "qc_expr_n_panel_fdr_sig": qc_d.get("expr_n_panel_fdr_sig"),
+            }
+
+    return summary
+
+
 def _render_summary_figure(
     sl_df: pd.DataFrame,
     expr_df: pd.DataFrame,
     out_path: Path,
+    *,
+    fdr_threshold: float = 0.05,
 ) -> bool:
     """Render clean 2-panel summary figure (300 dpi, no overlap)."""
     fig, (ax1, ax2) = plt.subplots(
@@ -1344,7 +1730,7 @@ def _render_summary_figure(
             for _, r in plot_df.iterrows():
                 if bool(r["is_positive_control"]):
                     colors.append("#d97706" if float(r["mean_diff"]) > 0 else "#0f766e")
-                elif float(r["bh_fdr_genome_wide"]) < 0.05:
+                elif float(r["bh_fdr_genome_wide"]) < fdr_threshold:
                     colors.append("#b91c1c")
                 else:
                     colors.append("#2563eb")
@@ -1364,16 +1750,24 @@ def _render_summary_figure(
             ax1.set_yticks(y_pos)
             ax1.set_yticklabels(labels, fontsize=8.3)
             ax1.set_xlabel("Chronos mean_diff (Alt - WT; 95% Welch CI)", fontsize=9.5)
-            ax1.set_title("A. Genetic SL & Positive Controls [PC]\n(<0 = sensitive in alt, >0 = resistant)", fontsize=10.5, pad=8)
+            ax1.set_title(
+                "A. Genetic SL & Positive-Control Candidates [PC]\n(<0 = sensitive in alt, >0 = resistant)",
+                fontsize=10.5,
+                pad=8,
+            )
             ax1.grid(axis="x", linestyle=":", alpha=0.5)
             ax1.spines["top"].set_visible(False)
             ax1.spines["right"].set_visible(False)
 
             from matplotlib.lines import Line2D
+
             handles = [
                 Line2D([0], [0], marker="o", color="w", markerfacecolor="#0f766e", markersize=7, label="PC (sens <0)"),
                 Line2D([0], [0], marker="o", color="w", markerfacecolor="#d97706", markersize=7, label="PC (res >0)"),
-                Line2D([0], [0], marker="o", color="w", markerfacecolor="#b91c1c", markersize=7, label="Top non-CE (FDR<0.05)"),
+                Line2D(
+                    [0], [0], marker="o", color="w", markerfacecolor="#b91c1c", markersize=7,
+                    label=f"Top non-CE (GW FDR<{fdr_threshold:g})",
+                ),
                 Line2D([0], [0], marker="o", color="w", markerfacecolor="#2563eb", markersize=7, label="Top non-CE (nominal)"),
             ]
             ax1.legend(handles=handles, loc="lower right", fontsize=7.5, frameon=True, framealpha=0.9)
@@ -1381,7 +1775,7 @@ def _render_summary_figure(
 
     if not panel_a_plotted:
         ax1.text(0.5, 0.5, "No genetic SL hits available", ha="center", va="center", fontsize=10, color="#64748b")
-        ax1.set_title("A. Genetic SL & Positive Controls", fontsize=10.5, pad=8)
+        ax1.set_title("A. Genetic SL & Positive-Control Candidates", fontsize=10.5, pad=8)
         ax1.set_xticks([])
         ax1.set_yticks([])
 
@@ -1410,7 +1804,8 @@ def _render_summary_figure(
             ax2.set_xticks(np.arange(len(ordered_cols)))
             ax2.set_xticklabels(ordered_cols, fontsize=7.2, rotation=38, ha="right")
             ax2.set_title(
-                "B. Resistance Expression Markers (Spearman rho)\n(+ = higher expr in resistant; * p<0.05, ** panel FDR<0.05)",
+                f"B. Resistance Expression Markers (Spearman rho)\n"
+                f"(+ = higher expr in resistant; * p<0.05, ** panel FDR<{fdr_threshold:g})",
                 fontsize=10.5,
                 pad=8,
             )
@@ -1423,7 +1818,7 @@ def _render_summary_figure(
                     if not np.isfinite(v):
                         continue
                     mark = ""
-                    if np.isfinite(fdr_vals[i, j]) and fdr_vals[i, j] < 0.05:
+                    if np.isfinite(fdr_vals[i, j]) and fdr_vals[i, j] < fdr_threshold:
                         mark = "**"
                     elif np.isfinite(p_vals[i, j]) and p_vals[i, j] < 0.05:
                         mark = "*"
@@ -1436,7 +1831,10 @@ def _render_summary_figure(
             panel_b_plotted = True
 
     if not panel_b_plotted:
-        ax2.text(0.5, 0.5, "No resistance expression correlations available", ha="center", va="center", fontsize=10, color="#64748b")
+        ax2.text(
+            0.5, 0.5, "No resistance expression correlations available",
+            ha="center", va="center", fontsize=10, color="#64748b",
+        )
         ax2.set_title("B. Resistance Expression Markers", fontsize=10.5, pad=8)
         ax2.set_xticks([])
         ax2.set_yticks([])
@@ -1450,7 +1848,8 @@ def _render_summary_figure(
     fig.text(
         0.5,
         0.01,
-        "Sign convention: PRISM LFC & CTRP v2/GDSC2 AUC increase with resistance; CRISPR Chronos decreases with dependency (rho<0 = collateral sensitivity in resistant lines).",
+        "Sign convention: PRISM LFC & CTRP v2/GDSC2 AUC increase with resistance; "
+        "CRISPR Chronos decreases with dependency (rho<0 = collateral sensitivity in resistant lines).",
         ha="center",
         fontsize=7.8,
         color="#475569",
@@ -1475,6 +1874,7 @@ def run_analyze_synthetic_lethality(config: PipelineConfig, base_dir: Path) -> d
         logger.info("Synthetic lethality / resistance step disabled; skipping.")
         return {}
 
+    fdr_thresh = float(params["fdr_threshold"])
     raw_dir = base_dir / "data" / "raw"
     proc_dir = base_dir / "data" / "processed"
     results_dir = base_dir / "results"
@@ -1496,6 +1896,8 @@ def run_analyze_synthetic_lethality(config: PipelineConfig, base_dir: Path) -> d
     gdsc2_path = raw_dir / files_cfg.gdsc2.filename if files_cfg.gdsc2.filename else None
     tcga_path = raw_dir / files_cfg.tcga_sarc_tarball.filename if files_cfg.tcga_sarc_tarball.filename else None
 
+    n_configured = len(config.statistics.biomarkers.genetic_biomarkers)
+
     if not summary_path.exists() or not model_path.exists():
         logger.warning("Missing preprocess_summary.json or Model.csv; writing empty SL/resistance outputs.")
         empty_sl = pd.DataFrame(columns=SL_OUT_COLS)
@@ -1504,16 +1906,41 @@ def run_analyze_synthetic_lethality(config: PipelineConfig, base_dir: Path) -> d
         empty_sl.to_csv(results_dir / "sl_genetic_dependencies.csv", index=False)
         empty_rc.to_csv(results_dir / "resistance_crispr_combinations.csv", index=False)
         empty_re.to_csv(results_dir / "resistance_expression_markers.csv", index=False)
-        _render_summary_figure(empty_sl, empty_re, results_dir / "sl_resistance_summary.png")
+        _render_summary_figure(
+            empty_sl, empty_re, results_dir / "sl_resistance_summary.png", fdr_threshold=fdr_thresh
+        )
         payload = _sanitize_json_obj(
             {
                 "timestamp_utc": datetime.now(timezone.utc).isoformat(),
                 "status": "skipped_missing_prerequisites",
+                "fdr_threshold": fdr_thresh,
+                "fdr_scope_note": _build_fdr_scope_note(0, 0),
                 "sign_convention": SIGN_CONVENTION_NOTE,
                 "parameters": params,
+                "n_alterations_configured": n_configured,
+                "n_alterations_evaluated": 0,
+                "skipped_alterations": [],
+                "coamplification": {},
+                "export_completeness": {
+                    "sl_n_missing_gw_sig": 0,
+                    "sl_n_missing_adj_sig": 0,
+                    "resistance_crispr_n_missing_gw_sig": 0,
+                    "resistance_crispr_n_missing_adj_sig": 0,
+                    "resistance_expr_n_missing_panel_sig": 0,
+                    "resistance_expr_n_missing_adj_sig": 0,
+                },
                 "genetic_sl": {},
+                "positive_controls_summary": {
+                    "n_expected": int(len(POSITIVE_CONTROL_EXPECTATIONS)),
+                    "n_tested": 0,
+                    "n_direction_concordant_unadj": 0,
+                    "n_unadj_p_lt_005": 0,
+                    "n_direction_concordant_adj": 0,
+                    "n_adj_p_lt_005": 0,
+                },
                 "positive_controls": {},
                 "drug_resistance": {},
+                "qc_excluded_sensitivity": {},
             }
         )
         (proc_dir / "sl_resistance_audit.json").write_text(
@@ -1538,10 +1965,8 @@ def run_analyze_synthetic_lethality(config: PipelineConfig, base_dir: Path) -> d
         if mid:
             subtype_map[mid] = dis or "Unknown"
 
-    # Load CRISPR matrix
     crispr_df = _load_crispr_symbol_matrix(crispr_path) if crispr_path.exists() else pd.DataFrame()
 
-    # Load expression matrix ONCE for proliferation genes + resistance expression markers
     prolif_genes = list(config.statistics.confounders.proliferation_genes)
     needed_expr_genes = {g.strip().upper() for g in prolif_genes} | set(RESISTANCE_EXPRESSION_MARKERS)
     expr_df: pd.DataFrame | None = None
@@ -1551,20 +1976,17 @@ def run_analyze_synthetic_lethality(config: PipelineConfig, base_dir: Path) -> d
     prolif_series: pd.Series | None = None
     if expr_df is not None and not expr_df.empty and crispr_sarc_ids:
         prolif_series = compute_proliferation_score(expr_df, crispr_sarc_ids, prolif_genes)
-        # Validate covariate alignment helper compatibility
         _ = build_model_covariates(model_df, crispr_sarc_ids, prolif_series)
 
-    # Load genetic alteration matrices (only 7 biomarker genes)
     gen_genes = {spec.gene.strip().upper() for spec in config.statistics.biomarkers.genetic_biomarkers}
     mut_dam_df = load_omics_gene_matrix(dam_path, genes=gen_genes) if (dam_path is not None and dam_path.exists()) else None
     mut_hot_df = load_omics_gene_matrix(hot_path, genes=gen_genes) if (hot_path is not None and hot_path.exists()) else None
     cn_df = load_omics_gene_matrix(cn_path, genes=gen_genes) if (cn_path is not None and cn_path.exists()) else None
 
-    # Load optional TCGA-SARC median expression (curated genes in archive)
     tcga_median_map, tcga_meta = _load_tcga_sarc_median_expr(tcga_path)
 
     # --- Part 1: Genetic Synthetic Lethality ---
-    sl_df, alt_audit, pos_ctrl_results = analyze_genetic_synthetic_lethality(
+    sl_df, alt_audit, pos_ctrl_results, coamp_summary = analyze_genetic_synthetic_lethality(
         crispr_df,
         crispr_sarc_ids,
         subtype_map,
@@ -1577,6 +1999,7 @@ def run_analyze_synthetic_lethality(config: PipelineConfig, base_dir: Path) -> d
         config=config,
         min_group_size=params["min_group_size"],
         top_hits_per_pair=params["top_hits_per_pair"],
+        export_results=True,
     )
     sl_path = results_dir / "sl_genetic_dependencies.csv"
     sl_df.to_csv(sl_path, index=False)
@@ -1623,6 +2046,7 @@ def run_analyze_synthetic_lethality(config: PipelineConfig, base_dir: Path) -> d
         config,
         min_corr_samples=params["min_corr_samples"],
         top_hits_per_pair=params["top_hits_per_pair"],
+        export_results=True,
     )
 
     res_crispr_path = results_dir / "resistance_crispr_combinations.csv"
@@ -1630,19 +2054,87 @@ def run_analyze_synthetic_lethality(config: PipelineConfig, base_dir: Path) -> d
     res_crispr_df.to_csv(res_crispr_path, index=False)
     res_expr_df.to_csv(res_expr_path, index=False)
 
-    fig_path = results_dir / "sl_resistance_summary.png"
-    _render_summary_figure(sl_df, res_expr_df, fig_path)
+    # --- QC-excluded sensitivity (ACH-001275 / OSA 1777) ---
+    qc_sensitivity = _compute_qc_excluded_sensitivity(
+        crispr_df,
+        crispr_sarc_ids,
+        screen_tables,
+        expr_df,
+        subtype_map,
+        prolif_series,
+        mut_damaging_df=mut_dam_df,
+        mut_hotspot_df=mut_hot_df,
+        cn_df=cn_df,
+        common_essentials=common_essentials,
+        tcga_median_map=tcga_median_map,
+        config=config,
+        min_group_size=params["min_group_size"],
+        min_corr_samples=params["min_corr_samples"],
+        top_hits_per_pair=params["top_hits_per_pair"],
+        baseline_alt_audit=alt_audit,
+        baseline_drug_audit=drug_audit,
+    )
 
-    n_pc_tested = sum(1 for v in pos_ctrl_results.values() if v.get("present"))
-    n_pc_passed = sum(1 for v in pos_ctrl_results.values() if v.get("passed"))
+    fig_path = results_dir / "sl_resistance_summary.png"
+    _render_summary_figure(sl_df, res_expr_df, fig_path, fdr_threshold=fdr_thresh)
+
+    n_alt_eval = sum(1 for v in alt_audit.values() if v.get("tested"))
+    skipped_alts = [
+        {
+            "alteration": name,
+            "gene": v.get("gene"),
+            "n_alt": v.get("n_alt"),
+            "n_wt": v.get("n_wt"),
+            "reason": v.get("skip_reason"),
+        }
+        for name, v in alt_audit.items()
+        if not v.get("tested")
+    ]
+    n_drugs_eval = sum(
+        1 for v in drug_audit.values() if v.get("crispr_tested") or v.get("expr_tested")
+    )
+
+    pc_tested = [v for v in pos_ctrl_results.values() if v.get("present")]
+    pc_summary = {
+        "n_expected": int(len(POSITIVE_CONTROL_EXPECTATIONS)),
+        "n_tested": int(len(pc_tested)),
+        "n_direction_concordant_unadj": sum(1 for v in pc_tested if v.get("direction_concordant_unadj") is True),
+        "n_unadj_p_lt_005": sum(1 for v in pc_tested if v.get("unadj_p_lt_005") is True),
+        "n_direction_concordant_adj": sum(1 for v in pc_tested if v.get("direction_concordant_adj") is True),
+        "n_adj_p_lt_005": sum(1 for v in pc_tested if v.get("adj_p_lt_005") is True),
+    }
+
+    export_completeness = {
+        "sl_total_rows_exported": int(len(sl_df)),
+        "sl_total_gw_fdr_sig": sum(int(v.get("n_gw_fdr_sig", 0)) for v in alt_audit.values()),
+        "sl_total_adj_fdr_sig": sum(int(v.get("n_adj_fdr_sig", 0)) for v in alt_audit.values()),
+        "sl_n_missing_gw_sig": sum(int(v.get("n_missing_gw_sig", 0)) for v in alt_audit.values()),
+        "sl_n_missing_adj_sig": sum(int(v.get("n_missing_adj_sig", 0)) for v in alt_audit.values()),
+        "resistance_crispr_total_rows_exported": int(len(res_crispr_df)),
+        "resistance_crispr_total_gw_fdr_sig": sum(int(v.get("crispr_n_gw_fdr_sig", 0)) for v in drug_audit.values()),
+        "resistance_crispr_total_adj_fdr_sig": sum(int(v.get("crispr_n_adj_fdr_sig", 0)) for v in drug_audit.values()),
+        "resistance_crispr_n_missing_gw_sig": sum(int(v.get("crispr_n_missing_gw_sig", 0)) for v in drug_audit.values()),
+        "resistance_crispr_n_missing_adj_sig": sum(int(v.get("crispr_n_missing_adj_sig", 0)) for v in drug_audit.values()),
+        "resistance_expr_total_rows_exported": int(len(res_expr_df)),
+        "resistance_expr_total_panel_fdr_sig": sum(int(v.get("expr_n_panel_fdr_sig", 0)) for v in drug_audit.values()),
+        "resistance_expr_total_adj_fdr_sig": sum(int(v.get("expr_n_adj_fdr_sig", 0)) for v in drug_audit.values()),
+        "resistance_expr_n_missing_panel_sig": sum(int(v.get("expr_n_missing_panel_sig", 0)) for v in drug_audit.values()),
+        "resistance_expr_n_missing_adj_sig": sum(int(v.get("expr_n_missing_adj_sig", 0)) for v in drug_audit.values()),
+    }
+
     tcga_matched_in_sl = int(sl_df["tcga_sarc_median_log2_rsem"].notna().sum()) if not sl_df.empty else 0
 
     audit_payload = _sanitize_json_obj(
         {
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "status": "completed",
+            "fdr_threshold": fdr_thresh,
+            "fdr_scope_note": _build_fdr_scope_note(n_alt_eval, n_drugs_eval),
             "sign_convention": SIGN_CONVENTION_NOTE,
             "parameters": params,
+            "n_alterations_configured": int(n_configured),
+            "n_alterations_evaluated": int(n_alt_eval),
+            "skipped_alterations": skipped_alts,
             "input_provenance": {
                 "crispr_matrix": {"filename": crispr_path.name, "sha256": _optional_sha(crispr_path)},
                 "prism_matrix": {"filename": prism_mat_path.name, "sha256": _optional_sha(prism_mat_path)},
@@ -1682,19 +2174,18 @@ def run_analyze_synthetic_lethality(config: PipelineConfig, base_dir: Path) -> d
                 "tcga_sarc_expression": tcga_meta,
                 "n_tcga_sarc_rows_matched_in_sl_csv": tcga_matched_in_sl,
             },
+            "coamplification": coamp_summary,
+            "export_completeness": export_completeness,
             "drug_screens": {
                 "PRISM": prism_focal_meta,
                 "CTRPv2": ctrp_focal_meta,
                 "GDSC2": gdsc2_focal_meta,
             },
             "genetic_sl": alt_audit,
-            "positive_controls_summary": {
-                "n_expected": int(len(POSITIVE_CONTROL_EXPECTATIONS)),
-                "n_tested": int(n_pc_tested),
-                "n_passed": int(n_pc_passed),
-            },
+            "positive_controls_summary": pc_summary,
             "positive_controls": pos_ctrl_results,
             "drug_resistance": drug_audit,
+            "qc_excluded_sensitivity": qc_sensitivity,
             "outputs": {
                 "sl_genetic_dependencies_csv": str(sl_path.relative_to(base_dir)),
                 "resistance_crispr_combinations_csv": str(res_crispr_path.relative_to(base_dir)),
@@ -1707,11 +2198,21 @@ def run_analyze_synthetic_lethality(config: PipelineConfig, base_dir: Path) -> d
     audit_path = proc_dir / "sl_resistance_audit.json"
     audit_path.write_text(json.dumps(audit_payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     logger.info(
-        "SL/Resistance complete: positive_controls=%d/%d passed, sl_rows=%d, res_crispr_rows=%d, res_expr_rows=%d",
-        n_pc_passed,
-        n_pc_tested,
-        len(sl_df),
-        len(res_crispr_df),
-        len(res_expr_df),
+        "SL/Resistance complete: alts=%d/%d evaluated (skipped=%d), "
+        "PC unadj_dir=%d/%d unadj_p<0.05=%d/%d adj_dir=%d/%d adj_p<0.05=%d/%d, "
+        "missing_adj_sig=(sl:%d, res_crispr:%d)",
+        n_alt_eval,
+        n_configured,
+        len(skipped_alts),
+        pc_summary["n_direction_concordant_unadj"],
+        pc_summary["n_tested"],
+        pc_summary["n_unadj_p_lt_005"],
+        pc_summary["n_tested"],
+        pc_summary["n_direction_concordant_adj"],
+        pc_summary["n_tested"],
+        pc_summary["n_adj_p_lt_005"],
+        pc_summary["n_tested"],
+        export_completeness["sl_n_missing_adj_sig"],
+        export_completeness["resistance_crispr_n_missing_adj_sig"],
     )
     return audit_payload
