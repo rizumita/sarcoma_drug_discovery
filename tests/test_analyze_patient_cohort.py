@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 from sarcoma_drug_discovery.analyze_patient_cohort import (
+    _compute_depmap_concordance,
     compute_signature_scores,
     compute_survival_table,
     compute_tme_correlations_table,
@@ -19,6 +20,7 @@ from sarcoma_drug_discovery.analyze_patient_cohort import (
     run_analyze_patient_cohort,
 )
 from sarcoma_drug_discovery.config import load_config
+from sarcoma_drug_discovery.fetch_data import compute_sha256, download_cbioportal_study_tarball
 
 
 def _make_mock_tcga_tables(seed: int = 7) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -212,3 +214,154 @@ def test_missing_tarball_safe_fallback(tmp_path) -> None:
         p = tmp_path / "results" / fname
         assert p.exists() and p.stat().st_size > 0
     assert (tmp_path / "data" / "processed" / "patient_cohort_audit.json").exists()
+
+
+def test_depmap_concordance_strict_ddlps_and_patient_dedup(tmp_path) -> None:
+    cfg = load_config("config.yaml")
+    genes = get_patient_cohort_required_genes(cfg)
+    raw = tmp_path / "raw"
+    raw.mkdir(parents=True)
+
+    # TCGA mock with 5 DDLPS and 5 MPNST patients
+    clin_rows = [
+        {"PATIENT_ID": f"T_DD_{i}", "SUBTYPE_HARMONIZED": "DDLPS"} for i in range(5)
+    ] + [
+        {"PATIENT_ID": f"T_MP_{i}", "SUBTYPE_HARMONIZED": "MPNST"} for i in range(5)
+    ]
+    clin_df = pd.DataFrame(clin_rows).set_index("PATIENT_ID")
+    rng = np.random.default_rng(21)
+    tcga_expr = pd.DataFrame(
+        rng.normal(5.0, 1.0, size=(10, len(genes))),
+        index=clin_df.index,
+        columns=genes,
+    )
+
+    # DepMap mock:
+    # - 2 explicit DDLPS (should be included)
+    # - 2 Well-Differentiated Liposarcoma (must be excluded)
+    # - 2 unspecified Liposarcoma (must be excluded)
+    # - 3 MPNST where M2 & M3 share PatientID (should dedup to 2)
+    dm_models = [
+        {"ModelID": "DD1", "PatientID": "P1", "OncotreePrimaryDisease": "Liposarcoma", "OncotreeSubtype": "Dedifferentiated Liposarcoma"},
+        {"ModelID": "DD2", "PatientID": "P2", "OncotreePrimaryDisease": "Liposarcoma", "OncotreeSubtype": "Dedifferentiated Liposarcoma"},
+        {"ModelID": "WD1", "PatientID": "P3", "OncotreePrimaryDisease": "Liposarcoma", "OncotreeSubtype": "Well-Differentiated Liposarcoma"},
+        {"ModelID": "WD2", "PatientID": "P4", "OncotreePrimaryDisease": "Liposarcoma", "OncotreeSubtype": "Well-Differentiated Liposarcoma"},
+        {"ModelID": "LP1", "PatientID": "P5", "OncotreePrimaryDisease": "Liposarcoma", "OncotreeSubtype": "Liposarcoma"},
+        {"ModelID": "LP2", "PatientID": "P6", "OncotreePrimaryDisease": "Liposarcoma", "OncotreeSubtype": "Liposarcoma"},
+        {"ModelID": "M1", "PatientID": "PM1", "OncotreePrimaryDisease": "Nerve Sheath Tumor", "OncotreeSubtype": "Malignant Peripheral Nerve Sheath Tumor"},
+        {"ModelID": "M2", "PatientID": "PM2", "OncotreePrimaryDisease": "Nerve Sheath Tumor", "OncotreeSubtype": "Malignant Peripheral Nerve Sheath Tumor"},
+        {"ModelID": "M3", "PatientID": "PM2", "OncotreePrimaryDisease": "Nerve Sheath Tumor", "OncotreeSubtype": "Malignant Peripheral Nerve Sheath Tumor"},
+    ]
+    pd.DataFrame(dm_models).to_csv(raw / "Model.csv", index=False)
+    dm_expr = pd.DataFrame(
+        rng.normal(5.0, 1.0, size=(len(dm_models), len(genes))),
+        index=[r["ModelID"] for r in dm_models],
+        columns=[f"{g} ({i+1})" for i, g in enumerate(genes)],
+    )
+    dm_expr.index.name = "ModelID"
+    dm_expr.to_csv(raw / "OmicsExpr.csv")
+
+    cfg.data.files.model.filename = "Model.csv"
+    cfg.data.files.omics_expression.filename = "OmicsExpr.csv"
+
+    conc = _compute_depmap_concordance(clin_df, tcga_expr, cfg, raw)
+    assert conc["available"] is True
+    assert conc["histology_matching"] == "strict_explicit_subtype_deduplicated"
+    assert conc["n_depmap_duplicates_removed"] == 1
+    assert conc["by_subtype"]["DDLPS"]["n_depmap"] == 2
+    assert conc["by_subtype"]["MPNST"]["n_depmap"] == 2
+    assert "MFS" in conc["by_subtype"]
+
+
+def test_survival_without_clinical_covariates_leaves_adj_nan_and_supports_grade(tmp_path) -> None:
+    cfg = load_config("config.yaml")
+    pat_df, smp_df, expr_df = _make_mock_tcga_tables(seed=17)
+
+    # Part A: strip all clinical variation (no age, no sex, single subtype)
+    pat_a = pat_df.copy()
+    pat_a["AGE"] = np.nan
+    pat_a["SEX"] = ""
+    pat_a["SUBTYPE"] = "SARC_LMS"
+    smp_a = smp_df.copy()
+    smp_a["CANCER_TYPE_DETAILED"] = "Leiomyosarcoma"
+    smp_a["ONCOTREE_CODE"] = "LMS"
+    tb_a = _write_tarball(tmp_path / "no_covs.tar.gz", pat_a, smp_a, expr_df)
+    clin_a, expr_a, _ = load_tcga_sarc_bundle(tb_a)
+    z_a, _, sig_meta_a = compute_signature_scores(expr_a, cfg)
+    sv_a = compute_survival_table(clin_a, z_a, sig_meta_a, cfg)
+    r_a = sv_a[(sv_a["endpoint"] == "OS") & (sv_a["signature"] == "seleno_core")].iloc[0]
+    assert r_a["status"] == "evaluated"
+    assert pd.notna(r_a["uni_hr"])
+    assert r_a["adj_covariates"] == "none"
+    assert pd.isna(r_a["adj_hr"])
+    assert pd.isna(r_a["adj_p"])
+    assert pd.isna(r_a["adj_n"])
+    assert pd.isna(r_a["adj_events"])
+    assert pd.notna(r_a["tme_adj_hr"])
+
+    # Part B: optional tumor grade column is picked up automatically
+    pat_b = pat_df.copy()
+    pat_b["TUMOR_GRADE"] = ["G3" if i % 2 == 0 else "G2" for i in range(len(pat_b))]
+    tb_b = _write_tarball(tmp_path / "with_grade.tar.gz", pat_b, smp_df, expr_df)
+    clin_b, expr_b, _ = load_tcga_sarc_bundle(
+        tb_b,
+        exclude_primary_diseases=cfg.cohort.exclude_primary_diseases,
+    )
+    z_b, _, sig_meta_b = compute_signature_scores(expr_b, cfg)
+    sv_b = compute_survival_table(clin_b, z_b, sig_meta_b, cfg)
+    r_b = sv_b[(sv_b["endpoint"] == "OS") & (sv_b["signature"] == "seleno_core")].iloc[0]
+    assert "grade(ref=" in str(r_b["adj_covariates"])
+    assert pd.notna(r_b["adj_hr"])
+
+
+def test_download_cbioportal_study_tarball_is_byte_deterministic(tmp_path, monkeypatch) -> None:
+    import time
+
+    class _MockResp:
+        def __init__(self, data):
+            self._data = data
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self):
+            return self._data
+
+    def _mock_get(url, params=None, timeout=60.0):
+        dtype = (params or {}).get("clinicalDataType")
+        if dtype == "PATIENT":
+            return _MockResp([
+                {"patientId": "P2", "clinicalAttributeId": "AGE", "value": "55"},
+                {"patientId": "P1", "clinicalAttributeId": "SEX", "value": "Female"},
+                {"patientId": "P1", "clinicalAttributeId": "AGE", "value": "60"},
+            ])
+        return _MockResp([
+            {"patientId": "P1", "sampleId": "S1", "clinicalAttributeId": "SAMPLE_TYPE", "value": "Primary"},
+            {"patientId": "P2", "sampleId": "S2", "clinicalAttributeId": "SAMPLE_TYPE", "value": "Primary"},
+        ])
+
+    def _mock_post(url, params=None, json=None, timeout=60.0):
+        if "/genes/fetch" in url:
+            return _MockResp([
+                {"hugoGeneSymbol": "GPX4", "entrezGeneId": 2879},
+                {"hugoGeneSymbol": "PSTK", "entrezGeneId": 118672},
+            ])
+        return _MockResp([
+            {"entrezGeneId": 2879, "sampleId": "S1", "value": 100.5},
+            {"entrezGeneId": 2879, "sampleId": "S2", "value": 200.5},
+            {"entrezGeneId": 118672, "sampleId": "S1", "value": 50.0},
+            {"entrezGeneId": 118672, "sampleId": "S2", "value": 75.0},
+        ])
+
+    monkeypatch.setattr("sarcoma_drug_discovery.fetch_data.requests.get", _mock_get)
+    monkeypatch.setattr("sarcoma_drug_discovery.fetch_data.requests.post", _mock_post)
+
+    p1 = tmp_path / "run1.tar.gz"
+    p2 = tmp_path / "run2.tar.gz"
+    url = "https://www.cbioportal.org/api/studies/mock_study"
+    download_cbioportal_study_tarball(url, p1, ["GPX4", "PSTK"])
+    time.sleep(1.1)
+    download_cbioportal_study_tarball(url, p2, ["GPX4", "PSTK"])
+
+    assert compute_sha256(p1) == compute_sha256(p2)
+    assert p1.read_bytes() == p2.read_bytes()

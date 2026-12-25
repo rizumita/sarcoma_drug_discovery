@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import tarfile
 import warnings
 from datetime import datetime, timezone
@@ -24,6 +25,7 @@ from statsmodels.stats.multitest import multipletests
 from sarcoma_drug_discovery.analyze_confounders import fit_ols_hc3_batch, load_omics_gene_matrix
 from sarcoma_drug_discovery.config import PipelineConfig
 from sarcoma_drug_discovery.fetch_data import compute_sha256
+from sarcoma_drug_discovery.preprocess import _deduplicate_models
 
 logger = logging.getLogger(__name__)
 
@@ -499,6 +501,17 @@ def load_tcga_sarc_bundle(
     else:
         clin_df["SEX_MALE"] = np.nan
 
+    grade_col = next(
+        (c for c in ("GRADE", "TUMOR_GRADE", "NEOPLASM_HISTOLOGIC_GRADE", "FNCLCC_GRADE") if c in clin_df.columns),
+        None,
+    )
+    if grade_col:
+        g_raw = clin_df[grade_col].fillna("").astype(str).str.strip()
+        g_invalid = g_raw.str.lower().isin({"", "nan", "none", "na", "gx", "[not available]", "unknown", "not evaluated"})
+        clin_df["GRADE_CAT"] = np.where(g_invalid, "", g_raw)
+    else:
+        clin_df["GRADE_CAT"] = ""
+
     meta: dict[str, Any] = {
         "source_file": path.name,
         "members_used": members_used,
@@ -810,6 +823,28 @@ def _build_clinical_design(
                     cov_parts[f"sub_{cat}"] = (st_col == cat).astype(np.float64)
                 labels.append(f"subtype(ref={ref_cat})")
 
+    if "GRADE_CAT" in sub_clin.columns:
+        gr = sub_clin["GRADE_CAT"].fillna("").astype(str).str.strip()
+        valid_gr = gr != ""
+        if int(valid_gr.sum()) >= max(len(sub_clin) - 5, 5):
+            # Replace rare missing entries with empty -> exclude from grade dummy creation unless >=2 populated levels pass.
+            gr_pop = gr[valid_gr]
+            keep_g: list[str] = []
+            for g_val, g_cnt in gr_pop.value_counts().items():
+                ev_g = int(status_arr[(gr == g_val).to_numpy()].sum())
+                if int(g_cnt) >= min_samples_subtype and ev_g >= 2:
+                    keep_g.append(str(g_val))
+            if len(keep_g) >= 2:
+                # Impute rare missing/small levels to reference category (most frequent eligible level).
+                counts_g = gr_pop[gr_pop.isin(keep_g)].value_counts()
+                ref_g = str(counts_g.index[0])
+                gr_col = gr.where(gr.isin(keep_g), ref_g)
+                for cat in sorted(keep_g):
+                    if cat == ref_g:
+                        continue
+                    cov_parts[f"grade_{cat}"] = (gr_col == cat).astype(np.float64)
+                labels.append(f"grade(ref={ref_g})")
+
     return pd.DataFrame(cov_parts, index=sub_clin.index), labels
 
 
@@ -892,10 +927,14 @@ def compute_survival_table(
             uni_df = pd.DataFrame({"score": x_arr}, index=sub_clin.index)
             u_hr, u_lo, u_hi, u_p, u_ph_rho, u_ph_p, u_ok = _fit_cox_single(t_arr, s_arr, uni_df, "score")
 
-            # Clinical-adjusted Cox PH
+            # Clinical-adjusted Cox PH (never fall back to univariate as "adjusted")
             clin_covs, cov_labels = _build_clinical_design(sub_clin, s_arr, min_sub)
-            adj_df = pd.concat([uni_df, clin_covs], axis=1)
-            a_hr, a_lo, a_hi, a_p, a_ph_rho, a_ph_p, a_ok = _fit_cox_single(t_arr, s_arr, adj_df, "score")
+            if not clin_covs.empty and cov_labels:
+                adj_df = pd.concat([uni_df, clin_covs], axis=1)
+                a_hr, a_lo, a_hi, a_p, a_ph_rho, a_ph_p, a_ok = _fit_cox_single(t_arr, s_arr, adj_df, "score")
+            else:
+                a_hr = a_lo = a_hi = a_p = a_ph_rho = a_ph_p = np.nan
+                a_ok = False
             ph_rho = a_ph_rho if a_ok else u_ph_rho
             ph_p = a_ph_p if a_ok else u_ph_p
             ph_ok = bool(ph_p >= 0.05) if np.isfinite(ph_p) else None
@@ -910,7 +949,11 @@ def compute_survival_table(
                         if tv.notna().all() and float(tv.std(ddof=1)) > 0:
                             tme_parts[tme_col] = tv
                 if tme_parts:
-                    tme_df = pd.concat([adj_df, pd.DataFrame(tme_parts, index=sub_clin.index)], axis=1)
+                    parts_for_tme = [uni_df]
+                    if not clin_covs.empty:
+                        parts_for_tme.append(clin_covs)
+                    parts_for_tme.append(pd.DataFrame(tme_parts, index=sub_clin.index))
+                    tme_df = pd.concat(parts_for_tme, axis=1)
                     tme_hr, tme_lo, tme_hi, tme_p, _, _, _ = _fit_cox_single(t_arr, s_arr, tme_df, "score")
 
             rows.append(
@@ -1080,31 +1123,46 @@ def _compute_depmap_concordance(
         return {"available": False, "reason": f"load_error: {exc}"}
 
     def _map_dm_subtype(row: pd.Series) -> str:
-        pd_str = str(row.get("OncotreePrimaryDisease", "") or "").lower()
-        st_str = str(row.get("OncotreeSubtype", "") or "").lower()
-        if "leiomyosarcoma" in pd_str or "leiomyosarcoma" in st_str:
-            return "LMS"
-        if "liposarcoma" in pd_str or "liposarcoma" in st_str:
+        pd_str = str(row.get("OncotreePrimaryDisease", "") or "").strip().lower()
+        st_str = str(row.get("OncotreeSubtype", "") or "").strip().lower()
+        # Strict explicit histology matching (excludes WDLPS & unspecified Liposarcoma from DDLPS).
+        if "dedifferentiated liposarcoma" in st_str or "dedifferentiated liposarcoma" in pd_str:
             return "DDLPS"
+        if "leiomyosarcoma" in st_str or "leiomyosarcoma" in pd_str:
+            return "LMS"
         if "undifferentiated pleomorphic" in st_str or "undifferentiated pleomorphic" in pd_str:
             return "UPS"
-        if "synovial sarcoma" in pd_str or "synovial sarcoma" in st_str:
+        if "myxofibrosarcoma" in st_str or "myxofibrosarcoma" in pd_str:
+            return "MFS"
+        if "synovial sarcoma" in st_str or "synovial sarcoma" in pd_str:
             return "SS"
-        if "nerve sheath" in pd_str or "mpnst" in st_str:
+        if "malignant peripheral nerve sheath" in st_str or "mpnst" in st_str or "malignant peripheral nerve sheath" in pd_str or "mpnst" in pd_str:
             return "MPNST"
         return ""
 
-    sarc_dm = model_df[model_df["ModelID"].isin(dm_expr.index)].copy()
-    sarc_dm["_tcga_sub"] = sarc_dm.apply(_map_dm_subtype, axis=1)
-    sarc_dm = sarc_dm[sarc_dm["_tcga_sub"] != ""]
     genes = sorted(set(get_patient_cohort_required_genes(config)) & set(expr_tcga.columns) & set(dm_expr.columns))
     if not genes:
         return {"available": False, "reason": "no_shared_genes"}
 
+    sarc_dm = model_df[model_df["ModelID"].isin(dm_expr.index)].copy()
+    sarc_dm["_tcga_sub"] = sarc_dm.apply(_map_dm_subtype, axis=1)
+    sarc_dm = sarc_dm[sarc_dm["_tcga_sub"] != ""].copy()
+    if sarc_dm.empty:
+        return {"available": True, "n_shared_genes": len(genes), "n_depmap_duplicates_removed": 0, "histology_matching": "strict_explicit_subtype_deduplicated", "by_subtype": {}}
+
+    # Patient-level deduplication (keep lowest missing-rate representative per PatientID).
+    miss_rate = dm_expr[genes].isna().mean(axis=1)
+    sarc_dm_dedup, n_dup_dm = _deduplicate_models(
+        sarc_dm,
+        set(sarc_dm["ModelID"].astype(str)),
+        miss_rate,
+        deduplicate=True,
+    )
+
     out_sub: dict[str, Any] = {}
-    for sub in ("LMS", "DDLPS", "UPS", "SS", "MPNST"):
+    for sub in ("LMS", "DDLPS", "UPS", "MFS", "SS", "MPNST"):
         t_ids = clin_df.index[clin_df["SUBTYPE_HARMONIZED"] == sub].tolist()
-        d_ids = sarc_dm.loc[sarc_dm["_tcga_sub"] == sub, "ModelID"].tolist()
+        d_ids = sarc_dm_dedup.loc[sarc_dm_dedup["_tcga_sub"] == sub, "ModelID"].astype(str).tolist()
         if len(t_ids) < 3 or len(d_ids) < 2:
             out_sub[sub] = {"n_tcga": len(t_ids), "n_depmap": len(d_ids), "spearman_rho": None, "p": None}
             continue
@@ -1118,7 +1176,13 @@ def _compute_depmap_concordance(
             "spearman_rho": round(float(rho), 4) if np.isfinite(rho) else None,
             "p": float(pval) if np.isfinite(pval) else None,
         }
-    return {"available": True, "n_shared_genes": len(genes), "by_subtype": out_sub}
+    return {
+        "available": True,
+        "n_shared_genes": len(genes),
+        "n_depmap_duplicates_removed": int(n_dup_dm),
+        "histology_matching": "strict_explicit_subtype_deduplicated",
+        "by_subtype": out_sub,
+    }
 
 
 def plot_patient_cohort_summary(
@@ -1207,7 +1271,23 @@ def plot_patient_cohort_summary(
         ax_b.set_yticklabels(sigs_b, fontsize=8.0)
         ax_b.invert_yaxis()
         ax_b.set_xlabel("Adjusted Hazard Ratio per 1 SD (95% CI, log scale)", fontsize=9.0)
-        ax_b.set_title("B. Clinical-Adjusted Cox PH (OS & PFS)\n(age + sex + subtype)", fontsize=10.5, fontweight="bold")
+        cov_raw = (
+            sv_ev["adj_covariates"]
+            .dropna()
+            .astype(str)
+            .str.strip()
+            .tolist()
+        )
+        cov_tokens: list[str] = []
+        for entry in cov_raw:
+            if entry.lower() in {"", "none"}:
+                continue
+            for tok in entry.split("+"):
+                clean_tok = re.sub(r"\([^)]*\)", "", tok).strip()
+                if clean_tok and clean_tok not in cov_tokens:
+                    cov_tokens.append(clean_tok)
+        cov_subtitle = " + ".join(cov_tokens) if cov_tokens else "no covariates"
+        ax_b.set_title(f"B. Clinical-Adjusted Cox PH (OS & PFS)\n({cov_subtitle})", fontsize=10.5, fontweight="bold")
         ax_b.grid(axis="x", alpha=0.25, ls=":")
         ax_b.legend(loc="best", fontsize=8.0, frameon=True, facecolor="white")
 
@@ -1236,8 +1316,13 @@ def plot_patient_cohort_summary(
                     if not rr.empty and rr.iloc[0]["status"] == "evaluated":
                         r0 = rr.iloc[0]
                         lr_p_txt = f"{float(r0['logrank_p']):.3g}" if pd.notna(r0.get("logrank_p")) else "NA"
-                        hr_txt = f"{float(r0['adj_hr']):.2f} [{float(r0['adj_ci95_low']):.2f}-{float(r0['adj_ci95_high']):.2f}]" if pd.notna(r0.get("adj_hr")) else "NA"
-                        ann = f"Log-rank p = {lr_p_txt}\nAdj. HR = {hr_txt}"
+                        if pd.notna(r0.get("adj_hr")) and pd.notna(r0.get("adj_ci95_low")) and pd.notna(r0.get("adj_ci95_high")):
+                            hr_line = f"Adj. HR = {float(r0['adj_hr']):.2f} [{float(r0['adj_ci95_low']):.2f}-{float(r0['adj_ci95_high']):.2f}]"
+                        elif pd.notna(r0.get("uni_hr")) and pd.notna(r0.get("uni_ci95_low")) and pd.notna(r0.get("uni_ci95_high")):
+                            hr_line = f"Uni. HR = {float(r0['uni_hr']):.2f} [{float(r0['uni_ci95_low']):.2f}-{float(r0['uni_ci95_high']):.2f}]"
+                        else:
+                            hr_line = "HR = NA"
+                        ann = f"Log-rank p = {lr_p_txt}\n{hr_line}"
                 if ann:
                     ax_c.text(0.97, 0.96, ann, transform=ax_c.transAxes, ha="right", va="top", fontsize=8.5, bbox={"boxstyle": "round,pad=0.35", "facecolor": "white", "alpha": 0.9, "edgecolor": "#cccccc"})
                 ax_c.set_ylim(-0.02, 1.04)

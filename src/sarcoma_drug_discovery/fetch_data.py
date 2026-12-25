@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
 import json
@@ -9,7 +10,6 @@ import logging
 import os
 import tarfile
 from collections.abc import Sequence
-from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -74,7 +74,8 @@ def download_cbioportal_study_tarball(
         .reset_index()
         .rename(columns={"patientId": "PATIENT_ID"})
     )
-    pat_piv = pat_piv.sort_values("PATIENT_ID")
+    pat_attr_cols = sorted(c for c in pat_piv.columns if c != "PATIENT_ID")
+    pat_piv = pat_piv[["PATIENT_ID"] + pat_attr_cols].sort_values("PATIENT_ID")
 
     # 2. Sample clinical table
     r_smp = requests.get(
@@ -97,7 +98,8 @@ def download_cbioportal_study_tarball(
         .reset_index()
         .rename(columns={"patientId": "PATIENT_ID", "sampleId": "SAMPLE_ID"})
     )
-    smp_piv = smp_piv.sort_values(["PATIENT_ID", "SAMPLE_ID"])
+    smp_attr_cols = sorted(c for c in smp_piv.columns if c not in {"PATIENT_ID", "SAMPLE_ID"})
+    smp_piv = smp_piv[["PATIENT_ID", "SAMPLE_ID"] + smp_attr_cols].sort_values(["PATIENT_ID", "SAMPLE_ID"])
     sample_ids = sorted(smp_piv["SAMPLE_ID"].astype(str).unique().tolist())
 
     # 3. Resolve HUGO gene symbols -> Entrez IDs
@@ -149,7 +151,6 @@ def download_cbioportal_study_tarball(
         "study_id": study_id,
         "api_url": study_api_url,
         "molecular_profile_id": profile_id,
-        "fetched_at": datetime.now(timezone.utc).isoformat(),
         "n_patients": int(len(pat_piv)),
         "n_samples": int(len(smp_piv)),
         "n_genes_requested": int(len(uniq_genes)),
@@ -158,22 +159,29 @@ def download_cbioportal_study_tarball(
         "n_expression_rows": int(len(expr_piv)),
     }
 
-    # 5. Atomically write deterministic .tar.gz archive
+    # 5. Atomically write byte-deterministic .tar.gz archive (no wall-clock timestamps).
     dest.parent.mkdir(parents=True, exist_ok=True)
     part_path = dest.with_suffix(dest.suffix + ".part")
     files_to_pack: list[tuple[str, bytes]] = [
         (f"{study_id}/data_clinical_patient.txt", pat_piv.to_csv(sep="\t", index=False).encode("utf-8")),
         (f"{study_id}/data_clinical_sample.txt", smp_piv.to_csv(sep="\t", index=False).encode("utf-8")),
         (f"{study_id}/data_mrna_seq_v2_rsem.txt", expr_piv.to_csv(sep="\t", index=False).encode("utf-8")),
-        (f"{study_id}/meta_fetch.json", (json.dumps(meta_fetch, indent=2, ensure_ascii=False) + "\n").encode("utf-8")),
+        (f"{study_id}/meta_fetch.json", (json.dumps(meta_fetch, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")),
     ]
     try:
-        with tarfile.open(part_path, "w:gz") as tf:
-            for arcname, payload in files_to_pack:
-                info = tarfile.TarInfo(name=arcname)
-                info.size = len(payload)
-                info.mtime = 0
-                tf.addfile(info, io.BytesIO(payload))
+        with part_path.open("wb") as raw_fh:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, mtime=0) as gz_fh:
+                with tarfile.open(fileobj=gz_fh, mode="w") as tf:
+                    for arcname, payload in files_to_pack:
+                        info = tarfile.TarInfo(name=arcname)
+                        info.size = len(payload)
+                        info.mtime = 0
+                        info.uid = 0
+                        info.gid = 0
+                        info.uname = ""
+                        info.gname = ""
+                        info.mode = 0o644
+                        tf.addfile(info, io.BytesIO(payload))
         if expected_sha256:
             actual = compute_sha256(part_path)
             if actual.lower() != expected_sha256.lower():
