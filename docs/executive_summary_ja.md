@@ -12,36 +12,57 @@
 | **ソフトウェア品質** | Python 完全再現可能パイプライン（`pytest` 自動テスト **84 件通過**、MIT License） |
 | **リポジトリ** | `https://github.com/rizumita/sarcoma_drug_discovery`（公開設定後アクセス可） |
 
-## 2. 妥当性確認（既知の陽性対照の自動再現）
+## 2. 妥当性確認（陽性対照の再現と Secondary 検証基準の厳密区分）
 
 - **既知ドライバー標的**: `FLI1`（Ewing 肉腫 **3位 / 16,393**, `mean_diff = -0.958`, `FDR = 7.12e-5`）、`PAX3` / `FOXO1`（FP-RMS で顕著に高依存: `PAX3 p = 0.004`, `FOXO1 p = 1.24e-4`）。
-- **既知の肉腫関連薬（Ewing 肉腫）**:
-  - `MELPHALAN`: Primary `FDR = 0.009`, Secondary IC50 `0.91 µM`（4.8x 選択性, 直交検証 `✓`）, 遊離 `Cmax/IC50 = 2.53x`（Reachable）, HC3 `Robust (Full-Adj FDR)`。
-  - `TOPOTECAN`: Secondary FDR 有意, IC50 `0.0090 µM`, `Cmax/IC50 = 1.09x`（Reachable; 単用量の Primary では汎毒性判定だが 8点用量反応で回復）。
-  - `TALAZOPARIB`: Primary `FDR = 0.022`, Secondary IC50 `0.022 µM`（**454.2x** 選択性, `✓`）, `Cmax/IC50 = 0.51x`（Borderline; `t1/2 ~90 h`）, `SLFN11 ρ = -0.57`。一方、`OLAPARIB` は Secondary `>10 µM`（Inactive）となり、単剤臨床試験の陰性結果と整合。
-  - `NIRAPARIB`: Ewing Secondary FDR 有意（IC50 `0.47 µM`, `Cmax/IC50 = 1.45x` Reachable）＋ Pan-Sarcoma Primary `FDR = 0.045`。
-  - `METHOTREXATE`: Ewing Primary `FDR = 0.005`, Secondary IC50 `0.34 µM`（`R² = 0.76`）, `Cmax/IC50 = 1.92x`（Reachable）, HC3 `Robust (Full-Adj FDR)`, `SLFN11 ρ = -0.64`（骨肉腫では標準薬、Ewing では非標準）。
+- **Primary と Secondary の細胞株重複（重要な前提）**: Ewing 肉腫の Secondary 測定株は **`MELPHALAN`・`TRIFLURIDINE`・`TALAZOPARIB`・`NIRAPARIB`・`TOPOTECAN`・`VORELOXIN` で 5/5（100%）、`METHOTREXATE` で 3/3（100%）が Primary と重複**しています（`pan_sarcoma` でも 16/16〜18/18、例外は `NIRAPARIB` 16/17・`TOPOTECAN` 17/18）。したがって PRISM Secondary は**独立細胞株での再現検証ではなく、同一細胞株での用量反応確認（intra-line dose-response confirmation）**として解釈します。
+- **検証区分（名目 `sec_validated` vs 多重検定補正 `sec_fdr_validated`）**:
+  - `NIRAPARIB`: Ewing Sec `n = 5`, `IC50 = 0.47 µM`, `FDR = 0.026`（`sec_validated = True`, **`sec_fdr_validated = True`**）, PK `1.45x`（Reachable）＋ Pan-Sarcoma Primary `FDR = 0.045`。
+  - `TOPOTECAN`: Ewing Sec `n = 5`, `IC50 = 0.0090 µM`, `FDR = 0.047`（`sec_validated = True`, **`sec_fdr_validated = True`**）, PK `1.09x`（Reachable; 単用量の Primary では汎毒性判定だが 8点用量反応で回復。ChEMBL 自動照合上の FDA 欄は `unchecked`、PMDA は `approved`）。
+  - `TALAZOPARIB`: Ewing Primary `FDR = 0.022`, Sec `n = 5`, `IC50 = 0.022 µM`（454.2x 選択性）, `p = 5.47e-4, FDR = 0.123`（`sec_validated = True`［名目基準通過］, **`sec_fdr_validated = False`**）, PK `0.51x`（Borderline; `t1/2 ~90 h`）。対照的に `OLAPARIB` は **Pan-Sarcoma Secondary（`n = 18`）で `>10 µM` Inactive**、**Ewing Secondary（`n = 5`）でも `IC50 = 1.91 µM`（`sec_validated = True`, `sec_fdr_validated = False`, `FDR = 0.231`）**と `TALAZOPARIB` より約 87 倍弱い。
+  - `MELPHALAN`: Ewing Primary `FDR = 0.009`, Sec `n = 5`, `IC50 = 0.91 µM`（4.8x）, `p = 0.009, FDR = 0.146`（`sec_validated = True`［名目基準通過］, **`sec_fdr_validated = False`**）, PK `2.53x`（Reachable）, HC3 `Robust (Full-Adj FDR)`。
+  - `METHOTREXATE`: Ewing Primary `FDR = 0.005`, Sec `n = 3`, `IC50 = 0.34 µM`, `FDR = 0.791`（**`sec_validated = False`, `sec_fdr_validated = False`**）, PK `1.92x`（Reachable）, HC3 `Robust (Full-Adj FDR)`（骨肉腫では標準薬、Ewing では非標準）。
 
-## 3. 比較的未開拓な研究仮説（前臨床・ウェット検証候補）
+## 3. 証拠強度順の研究仮説（要独立・前臨床検証）
 
-1. **Ewing 肉腫に対する `TRIFLURIDINE`（ロンサーフ配合成分）**
-   - Primary `mean_diff = -1.377`, `FDR = 1.63e-4`、Secondary IC50 `0.21 µM`（2.2x 選択性, `R² = 0.58`）、臨床遊離 `Cmax/IC50 <= 1.57x`（**Upper Bound**; 単剤は速やかに分解されるため tipiracil 配合の Lonsurf/TAS-102 が必須）。
-   - HC3 全補正 `p = 2.39e-7`（`Robust (Full-Adj FDR)`）、`SLFN11` 発現相関 `ρ = -0.68`（`p = 1.98e-4`, `n = 25`）。標的 `TYMS` が増殖スコア含有遺伝子のための軽微な過剰補正可能性にも留意が必要。
-2. **汎肉腫の `GPX4*` / セレノシステイン生合成・チオレドキシン還元・Fe-S クラスター軸**
-   - キュレーション経路解析で `Selenoproteins & Thioredoxin Redox`（`MWU FDR = 3.78e-4`, `HC3 p = 1.35e-9`）、`Selenocysteine Biosynthesis & Translation`（`MWU FDR = 0.010`, `HC3 p = 0.005`）、`Iron-Sulfur (Fe-S) Cluster Biogenesis`（`MWU FDR = 0.012`, `HC3 p = 0.030`）が上位に濃縮。
-   - **Common Essential 除外ギャップ**: `GPX4*` は標準の CE 除外フィルタで落とされるが、全遺伝子比較では肉腫平均 `-1.19` vs 対照 `-0.77`（`mean_diff = -0.42`, `p = 9.57e-8`, `HC3 p = 5.13e-4`, `Robust (Full-Adj FDR)`）と最大の選択的脆弱性を示す（Ewing `-1.57`, 骨肉腫 `-1.03`, RMS `-0.80`）。
-   - **ライブラリの空白域**: 直接 GPX4 阻害ツール化合物（`RSL3`, `ML210`, `ML162`, `FIN56`）は PRISM Repurposing 24Q2 非収載のため、肉腫株パネルでの直接ウェット検証が求められる。
-3. **横紋筋肉腫（RMS）における ER 膜複合体 `EMC2` / `MMGT1`**
-   - 両遺伝子とも RMS 優先標的かつ HC3 `Robust (Full-Adj FDR)`（`EMC2`: `FDR = 0.023`, `HC3 p = 3.36e-6`; `MMGT1`: `FDR = 0.030`, `HC3 p = 1.52e-6`）を示し、FP-RMS・FN-RMS に共通した脆弱性候補。
-4. **バイオマーカー層別化候補（探索的）**
-   - `VORELOXIN`（Phase 3）: `SLFN11 ρ = -0.69`（内 FDR `0.039`）、Secondary IC50 `0.53 µM`, `Cmax/IC50 = 0.95x`（Borderline; `TOP2A` 標的のため増殖交絡に注意）。
-   - `TRILACICLIB`（Phase 2）: `RB1 intact` 群で高感受性（奏効群平均 `-1.13`, 内 FDR `6.71e-4`, 全体 FDR `0.016`, サブタイプ補正 `p = 0.005`; Secondary IC50 未測定）。
+### 仮説1（最有力・方法論的ギャップ含む）：`GPX4*` / セレノシステイン生合成・チオレドキシン・Fe-S クラスター軸
+- **既知知見との位置づけ**: 高間葉系腫瘍の `GPX4`/フェロトーシス脆弱性は**既知の生物学的パラダイム**（Viswanathan et al., *Nature* 2017）。本解析の寄与は、最新 DepMap 24Q4 における①**Common Essential 除外ギャップ**の定量化、②**PRISM 24Q2 の直接阻害剤非収載（空白域）**の明示、③**交絡調整および Ewing 除外感度分析**による検証にある。
+- **Pan-Sarcoma（`n = 82`）**: `Selenoproteins & Thioredoxin Redox` 経路が筆頭（`MWU FDR = 3.78e-4`, `HC3 p = 1.35e-9`）。標準 CE 除外から漏れる `GPX4*` は肉腫平均 `-1.19` vs 対照 `-0.77`（`diff = -0.423, p = 9.57e-8, HC3 full p = 5.13e-4`）。
+- **Ewing 除外感度分析（`n = 56` vs 対照 `898`）**: 効果量は縮小するが主要遺伝子で交絡補正後も有意性が残存（ただし `GLRX3` は Ewing 寄与が大）:
 
-## 4. 副次的なデータ品質（QC）所見
+| 遺伝子 | Ewing除外 diff | Welch p | HC3 技術補正p | HC3 全補正β | HC3 全補正p |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `GPX4*` | `-0.246` | `1.09e-4` | `7.57e-6` | `-0.200` | `4.99e-3` |
+| `PSTK` | `-0.267` | `9.57e-8` | `1.28e-9` | `-0.204` | `1.25e-4` |
+| `FXN` | `-0.274` | `2.36e-7` | `1.33e-8` | `-0.218` | `3.98e-5` |
+| `SEPSECS` | `-0.259` | `9.64e-5` | `3.08e-5` | `-0.195` | `0.012` |
+| `TXNRD1` | `-0.252` | `1.75e-5` | `8.33e-6` | `-0.141` | `0.022` |
+| `ZEB2` | `-0.216` | `2.48e-5` | `5.81e-6` | `-0.189` | `3.34e-5` |
+| `GLRX3` | `-0.107` | `4.52e-4` | `2.40e-4` | `-0.056` | `0.092` |
 
-- DepMap Public 24Q4 の `Model.csv` で `Osteosarcoma` と分類されている **`ACH-001275`（`OSA 1777`, `CVCL_ZV94`）** において、`OmicsFusionFiltered.csv` に滑膜肉腫特有の **`SS18--SSX2`**（`FFPM = 8.7436`）が検出され、CRISPR 依存性でも滑膜肉腫に近い挙動（`SS18 = -0.290` vs 他OS中央値 `+0.212`、`BRD9 = -0.670` vs `+0.135`、`SMARCA4 = -0.691` vs `-0.006`）を示した。Cellosaurus 上の `SYO-1` コンタミ報告と一致し、骨肉腫コホート解析での留意点として有用。
+- **サブタイプ異質性**: `GPX4*` Chronos 平均は Ewing `-1.57`、UPS `-1.32`、滑膜 `-1.04`、骨肉腫 `-1.03`、脂肪肉腫 `-0.96` に対し、**RMS は `-0.80`（対照 `-0.77`）と差が小さい**ため、「全肉腫一律」ではなく「複数肉腫サブタイプにまたがる依存性」と解釈する。
+- **PRISM 24Q2 の空白域・PK 制約**: 直接 GPX4 阻害ツール（`RSL3`, `ML210`, `ML162`, `FIN56`）は PRISM 24Q2 非収載のためウェット検証が必須。代替反応した脂溶性スタチンは通常用量の `PPB > 99%` / nM 遊離濃度が大きな障壁となる。
 
-## 5. 主な限界と再現方法
+### 仮説2：Ewing 肉腫に対する `TRIFLURIDINE`（ロンサーフ／tipiracil 配合前提）
+- **位置づけ**: **Primary で強いシグナルを得て、同一株の用量反応で低 IC50 の補助的支持を得た候補（独立株再現・Secondary 検証基準は未達）**。
+- **定量値**: Primary `n = 12, diff = -1.377, FDR = 1.63e-4`, HC3 full `p = 2.39e-7`（`Robust Full-Adj FDR`）。Secondary `n = 5`（Primary と 5/5 重複）, `IC50 = 0.205 µM`（対照 `0.451 µM`, 2.2x 選択性, `R² = 0.58`）, `AUC diff = -0.091, p = 0.021, FDR = 0.188`（**`sec_validated = False`, `sec_fdr_validated = False`**）。
+- **PK 注意**: 臨床遊離 `Cmax/IC50 <= 1.57x` は `PPB > 96%` に基づく**上限推定（Upper Bound）**であり有効濃度到達を保証しない（かつ単剤不可・tipiracil 配合 Lonsurf 必須）。標的 `TYMS` の増殖スコア含有による軽微な過剰補正可能性にも留意。
+- **`SLFN11` 相関の交絡（重要修正）**: 肉腫全体（`n = 25`）では `ρ = -0.678, p = 1.98e-4`（ドシエ図表示）を示すが、層別化すると **Ewing のみ（`n = 11`）で `ρ = -0.109, p = 0.750`**、**非 Ewing（`n = 14`）で `ρ = -0.240, p = 0.409`**、**サブタイプ調整 HC3 OLS `p = 0.597`** となり、**Ewing サブタイプによる交絡の可能性が高い**。現時点で `SLFN11` を Ewing 内の予測バイオマーカーとは主張しない（なお `biomarker_expression_drug_correlations.csv` には点眼単剤経路フィルタ等の仕様により非出力）。
 
-- **主な限界**: 対照群は非肉腫固形がん細胞株（**正常臓器毒性は未評価**）。肝 CYP 代謝プロドラッグ（イホスファミド等）の偽陰性。免疫・腫瘍微小環境・併用療法は対象外。臨床 PK 評価はピーク遊離 `Cmax` ベース（`AUC` / `t1/2` / 腫瘍内集積は個別確認が必要）。2D 株データのため、オルガノイド/PDX 等の前臨床検証が必須。
+### 仮説3：横紋筋肉腫（RMS）における `EMC2` / `MMGT1`（ER 膜複合体）
+- **RMS 全体（`n = 12`）の候補**: 両遺伝子とも優先標的かつ HC3 `Robust (Full-Adj FDR)`（`EMC2`: `FDR = 0.023, HC3 p = 3.36e-6`; `MMGT1`: `FDR = 0.030, HC3 p = 1.52e-6`）。
+- **融合別層別化（探索的）**: FP-RMS（`n = 7`）と FN-RMS（`n = 5`）で方向性は一致するが、各群内 FDR は未達（`EMC2`: FP `FDR = 0.186` / FN `FDR = 0.558` / 実装分類 `Other`; `MMGT1`: FP `FDR = 0.287` / FN `FDR = 0.592` / 実装分類 `Shared RMS dependency`）。**融合状態を超えた共通性は探索的仮説にとどまる**。
+
+### 仮説4（探索的）：バイオマーカー層別化候補
+- `TRILACICLIB`（Phase 2）: `RB1 intact` 群で高感受性（奏効群平均 `-1.13`, 内 FDR `6.71e-4`, 全体 FDR `0.016`, サブタイプ補正 `p = 0.005`; Secondary IC50 未測定のためウェット測定が先決）。
+- `VORELOXIN`（Phase 3）: `SLFN11 ρ = -0.69`（内 FDR `0.039`, 全体 FDR `0.230`, サブタイプ補正 `p = 0.466`）, `IC50 = 0.53 µM`, `PK = 0.95x`（Borderline; 増殖・サブタイプ交絡に留意）。
+
+## 4. 細胞株 QC 所見と骨肉腫感度分析
+
+- DepMap Public 24Q4 の `Model.csv` で `Osteosarcoma` と分類されている **`ACH-001275`（`OSA 1777`, `CVCL_ZV94`）** に、滑膜肉腫特有の **`SS18--SSX2`**（`FFPM = 8.7436`）が検出され、CRISPR 依存性でも滑膜肉腫型（`SS18 = -0.290` vs 他 OS 中央値 `+0.212`、`BRD9 = -0.670` vs `+0.135`、`SMARCA4 = -0.691` vs `-0.006`）を示し、Cellosaurus の `SYO-1` コンタミ報告と一致。
+- **`ACH-001275` 除外骨肉腫感度分析（`n = 17 → 16`）**: 除外により滑膜肉腫様の下振れ（`SS18`: `+0.137 → +0.164`, `BRD9`: `+0.121 → +0.170`, `SMARCA4`: `-0.047 → -0.007`）が解消される一方、骨肉腫の `PSTK`（`-0.802, p = 3.15e-4`）・`FXN`（`-1.033, p = 1.67e-4`）依存性は頑健に維持された（`GPX4*` は平均 `-1.028` 不変, `p = 0.047 → 0.061`）。
+
+## 5. 主な限界・今後の課題・再現方法
+
+- **主な限界**: 対照群は非肉腫固形がん細胞株（**正常臓器毒性は未評価**）。肝 CYP 代謝プロドラッグ（イホスファミド等）の偽陰性。免疫・腫瘍微小環境・併用療法は対象外。臨床 PK 評価はピーク遊離 `Cmax` ベース。Primary–Secondary の細胞株重複が大きいため、**独立データセット・患者由来モデル（NCC 肉腫株パネル・PDX 等）での検証が必須**。一部薬剤で ChEMBL 自動照合上の FDA 欄が `unchecked` のため、臨床研究計画時は最新の FDA/PMDA 添付文書で最終確認が必要。
 - **再現コマンド**: `uv sync && uv run sarcoma-pipeline --config config.yaml`（詳細は `README.md` を参照；`KEGG DRUG API` 機能は学術・非商用限定のため既定で無効）。
