@@ -109,6 +109,11 @@ data:
       url: "https://www.cbioportal.org/api/studies/sarc_tcga_pan_can_atlas_2018"
       required_columns: []
       sha256: null
+    target_os_tarball:
+      filename: "os_target_gdc.tar.gz"
+      url: "https://www.cbioportal.org/api/studies/os_target_gdc"
+      required_columns: []
+      sha256: null
 
 cohort:
   sarcoma_lineages:
@@ -311,6 +316,32 @@ statistics:
     endpoints:
       - "OS"
       - "PFS"
+  sl_resistance:
+    enabled: true
+    min_group_size: 4
+    min_corr_samples: 10
+    focal_prism_drugs:
+      - "DOXORUBICIN"
+      - "TALAZOPARIB"
+      - "TRIFLURIDINE"
+      - "MELPHALAN"
+      - "TOPOTECAN"
+    focal_ctrp_drugs:
+      - "RSL3"
+      - "ML210"
+      - "ERASTIN"
+    focal_gdsc_drugs:
+      - "TALAZOPARIB"
+      - "OLAPARIB"
+      - "TOPOTECAN"
+      - "METHOTREXATE"
+    top_hits_per_pair: 25
+  pediatric_cohort:
+    enabled: true
+    min_events_survival: 10
+    min_corr_samples: 15
+    endpoints:
+      - "OS"
 
 approval:
   reference_csv: "data/reference/pmda_approved.csv"

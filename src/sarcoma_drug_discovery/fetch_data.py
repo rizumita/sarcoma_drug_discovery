@@ -124,8 +124,43 @@ def download_cbioportal_study_tarball(
     if not entrez_to_hugo:
         raise DataFetchError(f"No gene symbols resolved via cBioPortal API for {study_id}")
 
-    # 4. Fetch RNA-seq v2 RSEM expression matrix
-    profile_id = f"{study_id}_rna_seq_v2_mrna"
+    # 4. Auto-discover best mRNA expression profile and fetch matrix
+    preferred_profiles = [
+        f"{study_id}_rna_seq_v2_mrna",
+        f"{study_id}_mrna_seq_tpm",
+        f"{study_id}_mrna_seq_fpkm",
+        f"{study_id}_rna_seq_mrna",
+    ]
+    r_profiles = requests.get(
+        f"{api_base}/studies/{study_id}/molecular-profiles",
+        timeout=timeout,
+    )
+    r_profiles.raise_for_status()
+    profiles_payload = r_profiles.json()
+    available_profiles = {
+        str(p.get("molecularProfileId", "")).strip()
+        for p in (profiles_payload if isinstance(profiles_payload, list) else [])
+        if isinstance(p, dict) and p.get("molecularProfileId")
+    }
+    if available_profiles:
+        profile_id = next(
+            (cand for cand in preferred_profiles if cand in available_profiles),
+            None,
+        )
+        if profile_id is None:
+            raise DataFetchError(
+                f"No supported mRNA expression profile found for study {study_id}. "
+                f"Checked {preferred_profiles}; available={sorted(available_profiles)}"
+            )
+    else:
+        profile_id = preferred_profiles[0]
+        logger.warning(
+            "cBioPortal molecular-profiles lookup returned no molecularProfileId entries "
+            "for '%s'; defaulting to '%s'",
+            study_id,
+            profile_id,
+        )
+    logger.info("Selected cBioPortal mRNA profile '%s' for study '%s'", profile_id, study_id)
     r_mol = requests.post(
         f"{api_base}/molecular-profiles/{profile_id}/molecular-data/fetch",
         json={"entrezGeneIds": sorted(entrez_to_hugo.keys()), "sampleIds": sample_ids},
@@ -331,6 +366,7 @@ def fetch_all_data(
         ("gdsc2", config.data.files.gdsc2, False, False),
         ("gdsc1", config.data.files.gdsc1, False, False),
         ("tcga_sarc_tarball", config.data.files.tcga_sarc_tarball, False, False),
+        ("target_os_tarball", config.data.files.target_os_tarball, False, False),
     ]
 
     manifest: dict[str, dict[str, object]] = {}

@@ -65,6 +65,7 @@ class DataFilesConfig(BaseModel):
     gdsc2: FileSpec = Field(default_factory=FileSpec)
     gdsc1: FileSpec = Field(default_factory=FileSpec)
     tcga_sarc_tarball: FileSpec = Field(default_factory=FileSpec)
+    target_os_tarball: FileSpec = Field(default_factory=FileSpec)
 
 
 class DataConfig(BaseModel):
@@ -349,6 +350,48 @@ class PatientCohortStatsConfig(BaseModel):
     endpoints: list[str] = Field(default_factory=lambda: ["OS", "PFS"])
 
 
+class SyntheticLethalityStatsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    min_group_size: int = Field(default=4, ge=2)
+    min_corr_samples: int = Field(default=10, ge=4)
+    focal_prism_drugs: list[str] = Field(
+        default_factory=lambda: [
+            "DOXORUBICIN",
+            "TALAZOPARIB",
+            "TRIFLURIDINE",
+            "MELPHALAN",
+            "TOPOTECAN",
+        ]
+    )
+    focal_ctrp_drugs: list[str] = Field(
+        default_factory=lambda: [
+            "RSL3",
+            "ML210",
+            "ERASTIN",
+        ]
+    )
+    focal_gdsc_drugs: list[str] = Field(
+        default_factory=lambda: [
+            "TALAZOPARIB",
+            "OLAPARIB",
+            "TOPOTECAN",
+            "METHOTREXATE",
+        ]
+    )
+    top_hits_per_pair: int = Field(default=25, ge=1)
+
+
+class PediatricCohortStatsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    min_events_survival: int = Field(default=10, ge=3)
+    min_corr_samples: int = Field(default=15, ge=5)
+    endpoints: list[str] = Field(default_factory=lambda: ["OS"])
+
+
 class StatisticsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -370,6 +413,12 @@ class StatisticsConfig(BaseModel):
     )
     patient_cohort: PatientCohortStatsConfig = Field(
         default_factory=PatientCohortStatsConfig
+    )
+    sl_resistance: SyntheticLethalityStatsConfig = Field(
+        default_factory=SyntheticLethalityStatsConfig
+    )
+    pediatric_cohort: PediatricCohortStatsConfig = Field(
+        default_factory=PediatricCohortStatsConfig
     )
 
 

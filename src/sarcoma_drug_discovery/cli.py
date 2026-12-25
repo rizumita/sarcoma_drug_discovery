@@ -14,9 +14,11 @@ from sarcoma_drug_discovery.analyze_external_validation import run_analyze_exter
 from sarcoma_drug_discovery.analyze_fusions import run_analyze_fusions
 from sarcoma_drug_discovery.analyze_pathways import run_analyze_pathways
 from sarcoma_drug_discovery.analyze_patient_cohort import run_analyze_patient_cohort
+from sarcoma_drug_discovery.analyze_pediatric_cohort import run_analyze_pediatric_cohort
 from sarcoma_drug_discovery.analyze_pk import run_analyze_pk
 from sarcoma_drug_discovery.analyze_secondary import run_analyze_secondary
 from sarcoma_drug_discovery.analyze_sensitivity import run_analyze_sensitivity
+from sarcoma_drug_discovery.analyze_synthetic_lethality import run_analyze_synthetic_lethality
 from sarcoma_drug_discovery.analyze_targets import run_analyze_targets
 from sarcoma_drug_discovery.config import PipelineConfig, load_config
 from sarcoma_drug_discovery.fetch_data import fetch_all_data
@@ -39,6 +41,8 @@ ALL_STEPS = (
     "sensitivity",
     "external_val",
     "patient_cohort",
+    "sl_resistance",
+    "pediatric_cohort",
     "report",
 )
 
@@ -97,6 +101,10 @@ def run_pipeline(
             outputs["external_val"] = run_analyze_external_validation(config, base_dir)
         elif step == "patient_cohort":
             outputs["patient_cohort"] = run_analyze_patient_cohort(config, base_dir)
+        elif step == "sl_resistance":
+            outputs["sl_resistance"] = run_analyze_synthetic_lethality(config, base_dir)
+        elif step == "pediatric_cohort":
+            outputs["pediatric_cohort"] = run_analyze_pediatric_cohort(config, base_dir)
         elif step == "report":
             outputs["report"] = run_generate_report(
                 config,

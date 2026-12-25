@@ -2487,6 +2487,339 @@ def _build_patient_cohort_report_section(
     return lines
 
 
+def _build_sl_resistance_report_section(
+    sl_audit: dict[str, Any],
+    sl_dep_df: pd.DataFrame,
+    res_crispr_df: pd.DataFrame,
+    res_expr_df: pd.DataFrame,
+) -> list[str]:
+    """Render Track A synthetic lethality & drug resistance summary in results/report.md."""
+    if not sl_audit or sl_audit.get("status") != "completed":
+        return []
+
+    cohorts = sl_audit.get("cohorts", {})
+    pc_sum = sl_audit.get("positive_controls_summary", {})
+    lines: list[str] = [
+        "",
+        "### 合成致死・薬剤耐性メカニズム・併用標的候補サマリー（Track A: `sl_resistance`）",
+        "",
+        (
+            f"- 対象コホート: Pan-Sarcoma CRISPR **`n={cohorts.get('n_crispr_pan_sarcoma', 0)}`** / "
+            f"PRISM **`n={cohorts.get('n_prism_pan_sarcoma', 0)}`** / "
+            f"共通必須遺伝子除外数 `{cohorts.get('n_common_essentials', 0)}` / "
+            f"図表: `sl_resistance_summary.png`"
+        ),
+        (
+            f"- **陽性対照確認**: **`{pc_sum.get('n_passed', 0)} / {pc_sum.get('n_tested', 0)}`** 通過"
+            f"（期待 `{pc_sum.get('n_expected', 0)}`）"
+        ),
+        f"- **符号規約**: {sl_audit.get('sign_convention', '')}",
+        "",
+    ]
+
+    pc_dict = sl_audit.get("positive_controls", {})
+    if pc_dict:
+        pc_rows: list[list[str]] = []
+        for key, info in pc_dict.items():
+            if not isinstance(info, dict):
+                continue
+            ci_str = (
+                f"[{_fmt_float(info.get('ci95_low'))}, {_fmt_float(info.get('ci95_high'))}]"
+                if info.get("ci95_low") is not None and info.get("ci95_high") is not None
+                else "－"
+            )
+            passed_str = "✓" if info.get("passed") is True else ("－" if not info.get("present") else "✗")
+            pc_rows.append(
+                [
+                    _md_escape(key),
+                    _md_escape(info.get("expected_direction", "")),
+                    f"{info.get('n_alt', 0)} / {info.get('n_wt', 0)}",
+                    _fmt_float(info.get("mean_diff")),
+                    ci_str,
+                    _fmt_float(info.get("welch_p")),
+                    _fmt_float(info.get("bh_fdr_genome_wide")),
+                    _fmt_float(info.get("adj_beta")),
+                    _fmt_float(info.get("adj_p")),
+                    passed_str,
+                ]
+            )
+        if pc_rows:
+            lines.extend(
+                [
+                    "#### 遺伝的合成致死 陽性対照チェック（`sl_genetic_dependencies.csv`）",
+                    "",
+                    _markdown_table(
+                        ["変異→標的", "期待方向", "n_alt / n_wt", "mean_diff", "95% CI", "Welch p", "FDR(GW)", "調整β", "調整p", "判定"],
+                        pc_rows,
+                    ),
+                    "",
+                ]
+            )
+
+    gen_sl = sl_audit.get("genetic_sl", {})
+    if gen_sl:
+        g_rows = [
+            [
+                _md_escape(alt),
+                f"{info.get('n_alt', 0)} / {info.get('n_wt', 0)}",
+                "実施" if info.get("tested") else "スキップ",
+                str(info.get("n_fdr05_genome_wide", 0)),
+                str(info.get("n_fdr05_non_ce", 0)),
+                str(info.get("n_fdr05_adj_non_ce", 0)),
+            ]
+            for alt, info in gen_sl.items()
+            if isinstance(info, dict)
+        ]
+        lines.extend(
+            [
+                "#### 遺伝子変異・増幅層別化の検定サマリー",
+                "",
+                _markdown_table(
+                    ["バイオマーカー", "n_alt / n_wt", "状態", "GW FDR<0.05", "非CE FDR<0.05", "調整後 非CE FDR<0.05"],
+                    g_rows,
+                ),
+                "",
+            ]
+        )
+
+    if not res_crispr_df.empty and {"spearman_rho", "bh_fdr_genome_wide", "is_common_essential"}.issubset(res_crispr_df.columns):
+        cand_df = res_crispr_df[
+            (res_crispr_df["is_common_essential"] == False)  # noqa: E712
+            & (res_crispr_df["spearman_rho"] < 0)
+            & (res_crispr_df["bh_fdr_genome_wide"] < 0.05)
+        ].sort_values(["bh_fdr_genome_wide", "spearman_rho"])
+        if not cand_df.empty:
+            c_rows = [
+                [
+                    _md_escape(r.get("screen", "")),
+                    _md_escape(r.get("drug_name", "")),
+                    _md_escape(r.get("gene", "")),
+                    str(int(r["n"])) if pd.notna(r.get("n")) else "－",
+                    _fmt_float(r.get("spearman_rho"), digits=2),
+                    _fmt_float(r.get("spearman_p")),
+                    _fmt_float(r.get("bh_fdr_genome_wide")),
+                    _fmt_float(r.get("subtype_adj_p")),
+                ]
+                for _, r in cand_df.head(15).iterrows()
+            ]
+            lines.extend(
+                [
+                    "#### 耐性株における副次的感受性・併用標的候補（非CE・ρ<0・GW FDR<0.05、上位15、`resistance_crispr_combinations.csv`）",
+                    "",
+                    _markdown_table(
+                        ["スクリーン", "薬剤", "標的遺伝子", "n", "Spearman ρ", "p", "FDR(GW)", "サブタイプ調整p"],
+                        c_rows,
+                    ),
+                    "",
+                ]
+            )
+
+    if not res_expr_df.empty and "bh_fdr_panel" in res_expr_df.columns:
+        sig_expr = res_expr_df[res_expr_df["bh_fdr_panel"] < 0.05].sort_values("bh_fdr_panel")
+        if not sig_expr.empty:
+            e_rows = [
+                [
+                    _md_escape(r.get("screen", "")),
+                    _md_escape(r.get("drug_name", "")),
+                    _md_escape(r.get("marker_gene", "")),
+                    str(int(r["n"])) if pd.notna(r.get("n")) else "－",
+                    _fmt_float(r.get("spearman_rho"), digits=2),
+                    _fmt_float(r.get("bh_fdr_panel")),
+                    _fmt_float(r.get("subtype_adj_p")),
+                ]
+                for _, r in sig_expr.head(15).iterrows()
+            ]
+            lines.extend(
+                [
+                    "#### 耐性/感受性 発現マーカー相関（パネル FDR<0.05、上位15、`resistance_expression_markers.csv`）",
+                    "",
+                    _markdown_table(
+                        ["スクリーン", "薬剤", "マーカー", "n", "Spearman ρ", "パネルFDR", "サブタイプ調整p"],
+                        e_rows,
+                    ),
+                    "",
+                ]
+            )
+
+    return lines
+
+
+def _build_pediatric_cohort_report_section(
+    ped_audit: dict[str, Any],
+    pathway_df: pd.DataFrame,
+    survival_df: pd.DataFrame,
+    tme_corr_df: pd.DataFrame,
+) -> list[str]:
+    """Render Track C pediatric/AYA TARGET-OS patient cohort summary in results/report.md."""
+    if not ped_audit or not ped_audit.get("source_present"):
+        return []
+
+    lm = ped_audit.get("load_meta", {})
+    age_s = lm.get("age_years_summary", {})
+    os_ep = ped_audit.get("endpoint_summary", {}).get("OS", {})
+    rank_cmp = ped_audit.get("pathway_rank_vs_tcga_sarc", {})
+    tme_cmp = ped_audit.get("tme_concordance_vs_tcga_sarc", {})
+    dm_cmp = ped_audit.get("depmap_os_concordance", {})
+
+    lines: list[str] = [
+        "",
+        "### 小児・AYA 骨肉腫コホート照合サマリー（Track C: TARGET GDC `os_target_gdc`）",
+        "",
+        (
+            f"- 解析患者数: **`{lm.get('n_patients_analyzed', 0)}`**"
+            f"（分子プロファイル: `{lm.get('molecular_profile_id', 'unknown')}`、"
+            f"変換: `{lm.get('expression_transform', 'unknown')}`、図表: `pediatric_target_os_summary.png`）"
+        ),
+        (
+            f"- 年齢分布（`-DAYS_TO_BIRTH / 365.25` 優先復元）: 中央値 **`{_fmt_float(age_s.get('median_years'), digits=2)}歳`**"
+            f"（IQR `{_fmt_float(age_s.get('iqr_years'), digits=2)}`、範囲 `{_fmt_float(age_s.get('min_years'), digits=2)}–{_fmt_float(age_s.get('max_years'), digits=2)}歳`、"
+            f"`<18歳` **`{age_s.get('n_pediatric_lt18', 0)}/{age_s.get('n_valid', 0)}`** 名、GDC `AGE==18` 検閲復元 `{age_s.get('n_gdc_age18_censored_recovered_via_dtb', 0)}` 名）"
+        ),
+        f"- **対象範囲**: {ped_audit.get('pediatric_scope_note', '')}",
+        f"- **クロスプラットフォーム注意**: {ped_audit.get('cross_platform_note', '')}",
+        f"- **バルク純度の限界**: {ped_audit.get('bulk_purity_limitation_note', '')}",
+        "",
+    ]
+
+    if os_ep:
+        if os_ep.get("censoring_ok"):
+            lines.append(
+                f"- **OS 生存解析**: `n={os_ep.get('n_valid', 0)}`（イベント `{os_ep.get('n_events', 0)}` / 打ち切り `{os_ep.get('n_censored', 0)}`）"
+            )
+        else:
+            lines.append(
+                f"- **OS 生存解析（打ち切り欠落のため抑制）**: {os_ep.get('note', '')}"
+            )
+        lines.append("")
+
+    if rank_cmp.get("tcga_reference_available"):
+        lines.append(
+            f"- **成人 TCGA-SARC との平均発現ランク相関**: `ρ = {_fmt_float(rank_cmp.get('spearman_rho_mean_expr_rank'), digits=4)}`"
+            f"（`p = {_fmt_float(rank_cmp.get('spearman_p_mean_expr_rank'))}`、共有シグネチャ `{rank_cmp.get('n_shared_signatures', 0)}`）"
+        )
+    if tme_cmp.get("tcga_reference_available"):
+        lines.append(
+            f"- **TME 相関 vs TCGA-SARC サブタイプ調整β**: `ρ = {_fmt_float(tme_cmp.get('spearman_rho_vs_tcga_adj_beta'), digits=4)}`"
+            f"（`p = {_fmt_float(tme_cmp.get('spearman_p_vs_tcga_adj_beta'))}`、符号一致 `{tme_cmp.get('n_sign_concordant', 0)}/{tme_cmp.get('n_pairs_compared', 0)}` = `{_fmt_float(float(tme_cmp.get('sign_concordance_rate', 0.0)) * 100.0, digits=1)}%`）"
+        )
+    if dm_cmp.get("available"):
+        qc_ex = dm_cmp.get("qc_excluded", {})
+        all_os = dm_cmp.get("all_os", {})
+        lines.extend(
+            [
+                "",
+                "#### DepMap 骨肉腫細胞株との発現ランク一致（患者重複除去済み、94共有遺伝子）",
+                "",
+                _markdown_table(
+                    ["ビュー", "TARGET-OS n", "DepMap n", "遺伝子中央値 ρ", "95% CI", "p", "シグネチャ ρ"],
+                    [
+                        [
+                            "qc_excluded（ACH-001275除外）",
+                            str(qc_ex.get("n_target_os", 0)),
+                            str(qc_ex.get("n_depmap", 0)),
+                            _fmt_float(qc_ex.get("spearman_rho"), digits=4),
+                            f"[{_fmt_float(qc_ex.get('ci95_low'), digits=4)}, {_fmt_float(qc_ex.get('ci95_high'), digits=4)}]",
+                            _fmt_float(qc_ex.get("p")),
+                            _fmt_float(qc_ex.get("signature_mean_spearman_rho"), digits=4),
+                        ],
+                        [
+                            "all_os（全株）",
+                            str(all_os.get("n_target_os", 0)),
+                            str(all_os.get("n_depmap", 0)),
+                            _fmt_float(all_os.get("spearman_rho"), digits=4),
+                            f"[{_fmt_float(all_os.get('ci95_low'), digits=4)}, {_fmt_float(all_os.get('ci95_high'), digits=4)}]",
+                            _fmt_float(all_os.get("p")),
+                            _fmt_float(all_os.get("signature_mean_spearman_rho"), digits=4),
+                        ],
+                    ],
+                ),
+                "",
+            ]
+        )
+
+    if not survival_df.empty:
+        sv_ev = survival_df[survival_df["status"] == "evaluated"]
+        if not sv_ev.empty:
+            s_rows = [
+                [
+                    _md_escape(r.get("signature", "")),
+                    f"{int(r.get('n_events', 0))}/{int(r.get('n_patients', 0))}",
+                    _fmt_float(r.get("logrank_p")),
+                    _fmt_float(r.get("uni_hr"), digits=2),
+                    _fmt_float(r.get("adj_hr"), digits=2),
+                    _fmt_float(r.get("adj_p")),
+                    _fmt_float(r.get("panel_bh_fdr_adj")),
+                ]
+                for _, r in sv_ev.iterrows()
+                if pd.notna(r.get("n_patients")) and pd.notna(r.get("n_events"))
+            ]
+            if s_rows:
+                lines.extend(
+                    [
+                        "#### TARGET-OS 生存解析（`pediatric_target_os_survival.csv`）",
+                        "",
+                        _markdown_table(
+                            ["シグネチャ", "イベント/n", "Log-rank p", "単変量HR", "調整HR", "調整p", "調整FDR"],
+                            s_rows,
+                        ),
+                        "",
+                    ]
+                )
+        elif {"vital_status_diff_z_dec_vs_liv", "vital_status_panel_bh_fdr"}.issubset(survival_df.columns):
+            vs_df = survival_df.dropna(subset=["vital_status_diff_z_dec_vs_liv"]).sort_values(
+                "vital_status_welch_p"
+            )
+            if not vs_df.empty:
+                v_rows = [
+                    [
+                        _md_escape(r.get("signature", "")),
+                        _md_escape(r.get("signature_group", "")),
+                        _fmt_float(r.get("vital_status_diff_z_dec_vs_liv"), digits=2),
+                        _fmt_float(r.get("vital_status_welch_p")),
+                        _fmt_float(r.get("vital_status_panel_bh_fdr")),
+                    ]
+                    for _, r in vs_df.head(10).iterrows()
+                ]
+                lines.extend(
+                    [
+                        "#### 探索的バイナリ生死比較（追跡期間調整なし・上位10、`pediatric_target_os_survival.csv`）",
+                        "",
+                        _markdown_table(
+                            ["シグネチャ", "グループ", "Deceased-Living z差", "Welch p", "パネルFDR"],
+                            v_rows,
+                        ),
+                        "",
+                    ]
+                )
+
+    if not tme_corr_df.empty and "panel_bh_fdr_spearman" in tme_corr_df.columns:
+        sig_tme = tme_corr_df.sort_values("panel_bh_fdr_spearman").head(10)
+        t_rows = [
+            [
+                _md_escape(r.get("primary_signature", "")),
+                _md_escape(r.get("tme_or_confounder", "")),
+                _fmt_float(r.get("spearman_rho"), digits=2),
+                _fmt_float(r.get("panel_bh_fdr_spearman")),
+                _fmt_float(r.get("tcga_sarc_subtype_adj_beta"), digits=2),
+                "✓" if r.get("sign_concordant_vs_tcga_adj_beta") is True else "－",
+            ]
+            for _, r in sig_tme.iterrows()
+        ]
+        lines.extend(
+            [
+                "#### TARGET-OS TME・増殖スコア相関（上位10、`pediatric_target_os_tme_correlations.csv`）",
+                "",
+                _markdown_table(
+                    ["主要シグネチャ", "TME/交絡指標", "TARGET-OS ρ", "パネルFDR", "TCGA調整β", "符号一致"],
+                    t_rows,
+                ),
+                "",
+            ]
+        )
+
+    return lines
+
+
 def run_generate_report(
     config: PipelineConfig,
     base_dir: Path,
@@ -2583,6 +2916,20 @@ def run_generate_report(
     pc_pw_df = _read_optional_csv(results_dir / "patient_tcga_sarc_pathway_scores.csv") if patient_cohort_audit else pd.DataFrame()
     pc_sv_df = _read_optional_csv(results_dir / "patient_tcga_sarc_survival.csv") if patient_cohort_audit else pd.DataFrame()
     pc_tme_df = _read_optional_csv(results_dir / "patient_tcga_sarc_tme_correlations.csv") if patient_cohort_audit else pd.DataFrame()
+    sl_resistance_audit: dict[str, Any] = {}
+    sl_a_path = proc_dir / "sl_resistance_audit.json"
+    if config.statistics.sl_resistance.enabled and sl_a_path.exists():
+        sl_resistance_audit = json.loads(sl_a_path.read_text(encoding="utf-8"))
+    sl_dep_df = _read_optional_csv(results_dir / "sl_genetic_dependencies.csv") if sl_resistance_audit else pd.DataFrame()
+    res_crispr_df = _read_optional_csv(results_dir / "resistance_crispr_combinations.csv") if sl_resistance_audit else pd.DataFrame()
+    res_expr_df = _read_optional_csv(results_dir / "resistance_expression_markers.csv") if sl_resistance_audit else pd.DataFrame()
+    pediatric_cohort_audit: dict[str, Any] = {}
+    ped_a_path = proc_dir / "pediatric_cohort_audit.json"
+    if config.statistics.pediatric_cohort.enabled and ped_a_path.exists():
+        pediatric_cohort_audit = json.loads(ped_a_path.read_text(encoding="utf-8"))
+    ped_pw_df = _read_optional_csv(results_dir / "pediatric_target_os_pathway_summary.csv") if pediatric_cohort_audit else pd.DataFrame()
+    ped_sv_df = _read_optional_csv(results_dir / "pediatric_target_os_survival.csv") if pediatric_cohort_audit else pd.DataFrame()
+    ped_tme_df = _read_optional_csv(results_dir / "pediatric_target_os_tme_correlations.csv") if pediatric_cohort_audit else pd.DataFrame()
     cohorts = summary["cohorts"]
     crispr_subtypes = cohorts["crispr"]["subtypes"]
     prism_subtypes = cohorts["prism"]["subtypes"]
@@ -2696,6 +3043,12 @@ def run_generate_report(
 
     if patient_cohort_audit and (results_dir / "patient_tcga_sarc_summary.png").exists():
         generated["patient_tcga_sarc_summary"] = results_dir / "patient_tcga_sarc_summary.png"
+
+    if sl_resistance_audit and (results_dir / "sl_resistance_summary.png").exists():
+        generated["sl_resistance_summary"] = results_dir / "sl_resistance_summary.png"
+
+    if pediatric_cohort_audit and (results_dir / "pediatric_target_os_summary.png").exists():
+        generated["pediatric_target_os_summary"] = results_dir / "pediatric_target_os_summary.png"
 
     # 3. Markdown report (7 sections).
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -2889,6 +3242,8 @@ def run_generate_report(
             input_hashes[ext_key] = str(ext_info["sha256"])
     if patient_cohort_audit.get("sha256"):
         input_hashes["tcga_sarc_tarball"] = str(patient_cohort_audit["sha256"])
+    if pediatric_cohort_audit.get("sha256"):
+        input_hashes["target_os_tarball"] = str(pediatric_cohort_audit["sha256"])
     if pk_audit.get("sha256"):
         input_hashes["pk_reference_csv"] = str(pk_audit["sha256"])
     if fusion_audit.get("sha256"):
@@ -3040,6 +3395,12 @@ def run_generate_report(
     patient_cohort_section_lines = _build_patient_cohort_report_section(
         patient_cohort_audit, pc_pw_df, pc_sv_df, pc_tme_df
     )
+    sl_resistance_section_lines = _build_sl_resistance_report_section(
+        sl_resistance_audit, sl_dep_df, res_crispr_df, res_expr_df
+    )
+    pediatric_cohort_section_lines = _build_pediatric_cohort_report_section(
+        pediatric_cohort_audit, ped_pw_df, ped_sv_df, ped_tme_df
+    )
     fusion_citation_line = (
         f"- **DepMap 融合遺伝子**: `{fusion_audit['filename']}` (SHA-256: `{str(fusion_audit.get('sha256', ''))[:16]}...`)"
         if fusion_audit.get("filename")
@@ -3093,6 +3454,8 @@ def run_generate_report(
             *sensitivity_section_lines,
             *external_val_section_lines,
             *patient_cohort_section_lines,
+            *sl_resistance_section_lines,
+            *pediatric_cohort_section_lines,
             "",
             "## 6. 解析の限界（Limitations）と Phase 2 推奨事項",
             "",
@@ -3110,6 +3473,12 @@ def run_generate_report(
             bm_citation_line,
             fusion_citation_line,
             pk_citation_line,
+            (
+                f"- **TARGET GDC Osteosarcoma (`os_target_gdc`)**: cBioPortal REST API "
+                f"(SHA-256: `{str(pediatric_cohort_audit.get('sha256', ''))[:16]}...`, 小児/AYA 骨肉腫 RNA-seq TPM)"
+                if pediatric_cohort_audit.get("source_present")
+                else "- **TARGET GDC Osteosarcoma (`os_target_gdc`)**: 未統合"
+            ),
             f"- **ChEMBL API**: 有効=`{config.approval.enable_chembl_api}`（照合実行日: `{now_iso}`）",
             f"- **KEGG DRUG API（実行時照合）**: 有効=`{config.approval.enable_kegg_api}`（学術利用・非商用限定ライセンス）",
             *pmda_section_lines,
@@ -3137,6 +3506,8 @@ def run_generate_report(
         "sensitivity_audit": sensitivity_audit,
         "external_val_audit": external_val_audit,
         "patient_cohort_audit": patient_cohort_audit,
+        "sl_resistance_audit": sl_resistance_audit,
+        "pediatric_cohort_audit": pediatric_cohort_audit,
         "exclusion_summary": {
             "excluded_non_cancer_or_type": cohorts.get("excluded_non_cancer_or_type", 0),
             "common_essentials_count": summary.get("common_essentials_count", 0),

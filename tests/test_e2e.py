@@ -613,3 +613,135 @@ def test_e2e_with_patient_cohort_mock_tarball(mock_workspace) -> None:
     meta = json.loads((results / "run_metadata.json").read_text(encoding="utf-8"))
     assert meta["patient_cohort_audit"]["source_present"] is True
     assert "tcga_sarc_tarball" in meta["input_hashes"]
+
+
+def test_e2e_with_sl_resistance_and_pediatric_cohort_mock_tarball(mock_workspace) -> None:
+    import io
+    import tarfile
+
+    import numpy as np
+
+    from sarcoma_drug_discovery.analyze_patient_cohort import get_patient_cohort_required_genes
+
+    root, cfg, _ = mock_workspace
+    raw_dir = root / "data" / "raw"
+    proc_dir = root / "data" / "processed"
+    rng = np.random.default_rng(456)
+
+    # Create mock omics matrices so sl_resistance exercises genetic SL + expression markers.
+    model_df = pd.read_csv(raw_dir / cfg.data.files.model.filename)
+    model_ids = model_df["ModelID"].astype(str).tolist()
+    n_m = len(model_ids)
+    alt_genes = ["TP53", "RB1", "CDKN2A", "ATRX", "MDM2", "CDK4", "MYC"]
+    expr_genes = [
+        "SLFN11", "MGMT", "ABCB1", "ABCG2", "SLC7A11", "GPX4", "ZEB1", "BCL2L1", "MCL1",
+        "MDM2", "CDK4", "RB1", "TP53",
+    ]
+    mut_df = pd.DataFrame(0, index=model_ids, columns=alt_genes)
+    mut_df.iloc[:6, mut_df.columns.get_loc("TP53")] = 1
+    mut_df.iloc[2:8, mut_df.columns.get_loc("RB1")] = 1
+    mut_df.index.name = "ModelID"
+    mut_df.to_csv(raw_dir / "mock_mut_damaging.csv")
+    mut_df.to_csv(raw_dir / "mock_mut_hotspot.csv")
+    cn_df = pd.DataFrame(2.0, index=model_ids, columns=alt_genes)
+    cn_df.iloc[:5, cn_df.columns.get_loc("MDM2")] = 8.0
+    cn_df.iloc[:5, cn_df.columns.get_loc("CDK4")] = 8.0
+    cn_df.index.name = "ModelID"
+    cn_df.to_csv(raw_dir / "mock_cn.csv")
+    expr_mock = pd.DataFrame(rng.normal(4.0, 1.0, size=(n_m, len(expr_genes))), index=model_ids, columns=expr_genes)
+    expr_mock.index.name = "ModelID"
+    expr_mock.to_csv(raw_dir / "mock_expr.csv")
+    cfg.data.files.omics_mutations_damaging.filename = "mock_mut_damaging.csv"
+    cfg.data.files.omics_mutations_hotspot.filename = "mock_mut_hotspot.csv"
+    cfg.data.files.omics_cn.filename = "mock_cn.csv"
+    cfg.data.files.omics_expression.filename = "mock_expr.csv"
+    cfg.statistics.sl_resistance.min_group_size = 2
+    cfg.statistics.sl_resistance.min_corr_samples = 4
+
+    # Create mock TARGET-OS tarball with DAYS_TO_BIRTH (censoring-recovered pediatric ages) and OS.
+    genes = get_patient_cohort_required_genes(cfg)
+    pat_rows, smp_rows = [], []
+    expr_cols: dict[str, list[float]] = {}
+    for i in range(36):
+        pid = f"TARGET-40-E2{i:04d}"
+        sid = f"{pid}-01A"
+        age_years = float(rng.uniform(8.0, 22.0))
+        t_os = float(np.clip(rng.exponential(28.0), 2.0, 100.0))
+        ev_os = int(rng.binomial(1, 0.45))
+        pat_rows.append(
+            {
+                "PATIENT_ID": pid,
+                "AGE": 18 if age_years < 18.0 else int(age_years),
+                "DAYS_TO_BIRTH": -int(round(age_years * 365.25)),
+                "SEX": "Male" if i % 2 == 0 else "Female",
+                "OS_MONTHS": round(t_os, 2),
+                "OS_STATUS": "1:DECEASED" if ev_os else "0:LIVING",
+                "VITAL_STATUS": "Dead" if ev_os else "Alive",
+            }
+        )
+        smp_rows.append(
+            {
+                "PATIENT_ID": pid,
+                "SAMPLE_ID": sid,
+                "SPECIMEN_TYPE": "Primary Tumor",
+                "CANCER_TYPE_DETAILED": "Osteosarcoma",
+                "ONCOTREE_CODE": "OS",
+            }
+        )
+        expr_cols[sid] = [float(max(0.1, rng.lognormal(2.5, 0.8))) for _ in genes]
+
+    expr_tb = pd.DataFrame(expr_cols)
+    expr_tb.insert(0, "Entrez_Gene_Id", np.arange(1, len(genes) + 1))
+    expr_tb.insert(0, "Hugo_Symbol", genes)
+    meta_fetch = {
+        "study_id": "os_target_gdc",
+        "molecular_profile_id": "os_target_gdc_mrna_seq_tpm",
+        "n_genes_requested": len(genes),
+        "n_genes_resolved": len(genes),
+        "unresolved_genes": [],
+    }
+    tb_path = raw_dir / "mock_os_target_gdc.tar.gz"
+    with tarfile.open(tb_path, "w:gz") as tf:
+        for arcname, payload in (
+            ("os_target_gdc/data_clinical_patient.txt", pd.DataFrame(pat_rows).to_csv(sep="\t", index=False).encode("utf-8")),
+            ("os_target_gdc/data_clinical_sample.txt", pd.DataFrame(smp_rows).to_csv(sep="\t", index=False).encode("utf-8")),
+            ("os_target_gdc/data_mrna_seq_v2_rsem.txt", expr_tb.to_csv(sep="\t", index=False).encode("utf-8")),
+            ("os_target_gdc/meta_fetch.json", json.dumps(meta_fetch).encode("utf-8")),
+        ):
+            info = tarfile.TarInfo(name=arcname)
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+    cfg.data.files.target_os_tarball.filename = "mock_os_target_gdc.tar.gz"
+    cfg.statistics.pediatric_cohort.min_events_survival = 5
+    cfg.statistics.pediatric_cohort.min_corr_samples = 10
+
+    run_pipeline(cfg, root, steps=("preprocess", "sl_resistance", "pediatric_cohort", "report"))
+
+    results = root / "results"
+    for fname in (
+        "sl_genetic_dependencies.csv",
+        "resistance_crispr_combinations.csv",
+        "resistance_expression_markers.csv",
+        "sl_resistance_summary.png",
+        "pediatric_target_os_pathway_summary.csv",
+        "pediatric_target_os_survival.csv",
+        "pediatric_target_os_tme_correlations.csv",
+        "pediatric_target_os_summary.png",
+    ):
+        p = results / fname
+        assert p.exists() and p.stat().st_size > 0
+
+    assert (proc_dir / "sl_resistance_audit.json").exists()
+    assert (proc_dir / "pediatric_cohort_audit.json").exists()
+
+    report_text = (results / "report.md").read_text(encoding="utf-8")
+    assert "合成致死・薬剤耐性メカニズム・併用標的候補サマリー" in report_text
+    assert "小児・AYA 骨肉腫コホート照合サマリー" in report_text
+    assert "TARGET GDC Osteosarcoma (`os_target_gdc`)" in report_text
+
+    meta = json.loads((results / "run_metadata.json").read_text(encoding="utf-8"))
+    assert meta["sl_resistance_audit"]["status"] == "completed"
+    assert meta["pediatric_cohort_audit"]["source_present"] is True
+    assert "target_os_tarball" in meta["input_hashes"]
+    assert meta["generated_files"]["sl_resistance_summary"] == "sl_resistance_summary.png"
+    assert meta["generated_files"]["pediatric_target_os_summary"] == "pediatric_target_os_summary.png"
