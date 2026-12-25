@@ -3132,8 +3132,17 @@ def _build_therapeutic_window_report_section(
             ),
             (
                 f"- モダリティ分類（`antigen_modality_class`）: {_fmt_counts(mod_counts)} / "
-                f"`adc_eligible={part_b.get('n_adc_eligible', 0)}`, `cart_eligible={part_b.get('n_cart_eligible', 0)}`, "
-                f"`extracellular_access_verified={part_b.get('n_extracellular_access_verified', 0)}`（全計算候補で未検証）"
+                f"一次計算スクリーニング通過（`extracellular_access_verified=False` のため臨床適格ではない）: "
+                f"`adc_primary_screen_pass={part_b.get('n_adc_primary_pass', 0)}` "
+                f"（うち `n_adc_pass_patient_unmeasured={part_b.get('n_adc_pass_patient_unmeasured', 0)}`, "
+                f"`n_adc_pass_ihc_unmeasured={part_b.get('n_adc_pass_ihc_unmeasured', 0)}`）、"
+                f"`cart_primary_screen_pass={part_b.get('n_cart_primary_pass', 0)}`、"
+                f"`cart_tumor_intrinsic_screen_pass={part_b.get('n_cart_tumor_intrinsic_pass', 0)}`"
+            ),
+            (
+                "- **CAR-T 一次通過の解釈注意**: `ADAM12` は `caf_stroma_enriched`（間質/CAF 関連）であるため "
+                "`cart_primary_screen_pass=True` であっても **`cart_tumor_intrinsic_screen_pass=False`** です（直接の腫瘍細胞内在性 CAR-T 標的ではありません）。"
+                f"また、DepMap に専用対応サブタイプが存在しない TCGA-SARC `MFS` は **`pan_sarcoma_proxy_for_MFS`**（`{part_b.get('n_mfs_pan_sarcoma_proxy_rows', 0)}` 行）を使用しています。"
             ),
             f"- 主コンパートメント分類: {_fmt_counts(comp_counts)}",
             f"- `tcga_compartment_class`: {_fmt_counts(tcga_comp_counts)}",
@@ -3144,7 +3153,9 @@ def _build_therapeutic_window_report_section(
                 f"（**`{rec_rate:.1f}%`**、`validated_plasma_membrane={pos_ctrl.get('n_validated_plasma_membrane', 0)}`、"
                 f"`predicted_membrane_only={pos_ctrl.get('n_predicted_membrane_only', 0)}`、"
                 f"`canonical_surface_antigen={pos_ctrl.get('n_canonical_surface_antigen', 0)}`、"
-                f"`adc_eligible={pos_ctrl.get('n_adc_eligible', 0)}`, `cart_eligible={pos_ctrl.get('n_cart_eligible', 0)}`；HPA 膜注釈外: {not_hpa_str}）"
+                f"`adc_primary_screen_pass={pos_ctrl.get('n_adc_primary_pass', 0)}`, "
+                f"`cart_primary_screen_pass={pos_ctrl.get('n_cart_primary_pass', 0)}`, "
+                f"`cart_tumor_intrinsic_screen_pass={pos_ctrl.get('n_cart_tumor_intrinsic_pass', 0)}`；HPA 膜注釈外: {not_hpa_str}）"
             ),
             "",
             f"> **クロスプラットフォーム単位整合ルール（重要）**: {pc_info.get('cross_platform_rule', 'TCGA-SARC の RSEM 生値から GTEx v10 TPM 生値を差し引く比較は一切行っていません。')} {part_b.get('expression_ratio_note', '')}",
@@ -3164,10 +3175,10 @@ def _build_therapeutic_window_report_section(
         tier_rank = {"Favorable": 0, "Moderate_Caution": 1, "High_Vital_Organ_Risk": 2}
         ratio_col = "depmap_best_subtype_log2_tpm_p1_diff_vs_vital_max"
 
-        # Separate canonical ADC/CAR-T eligible putative_tumor_intrinsic candidates vs noncanonical/unconfirmed.
+        # Separate canonical primary-screen-pass putative_tumor_intrinsic candidates vs noncanonical/unconfirmed.
         ti_df = surf_df[measured_mask & (surf_df["compartment_class"] == "putative_tumor_intrinsic")].copy()
         if not ti_df.empty:
-            ti_df["_adc_rank"] = (~ti_df.get("adc_eligible", pd.Series(False, index=ti_df.index)).fillna(False).astype(bool)).astype(int)
+            ti_df["_adc_rank"] = (~ti_df.get("adc_primary_screen_pass", pd.Series(False, index=ti_df.index)).fillna(False).astype(bool)).astype(int)
             ti_df["_tr"] = ti_df["therapeutic_window_tier"].map(tier_rank).fillna(3)
             ti_df = ti_df.sort_values(
                 ["_adc_rank", "_tr", ratio_col] if ratio_col in ti_df.columns else ["_adc_rank", "_tr"],
@@ -3180,8 +3191,9 @@ def _build_therapeutic_window_report_section(
                     _fmt_float(r.get(ratio_col), digits=2),
                     _fmt_float(r.get("vital_max_tpm"), digits=2),
                     _md_escape(r.get("antigen_modality_class", "")),
-                    "✓" if bool(r.get("adc_eligible", False)) else "－",
-                    "✓" if bool(r.get("cart_eligible", False)) else "－",
+                    "✓" if bool(r.get("adc_primary_screen_pass", False)) else "－",
+                    "✓" if bool(r.get("cart_primary_screen_pass", False)) else "－",
+                    "✓" if bool(r.get("cart_tumor_intrinsic_screen_pass", False)) else "－",
                     _md_escape(r.get("tcga_compartment_class", "")),
                     _md_escape(r.get("target_os_compartment_class", "")),
                     _md_escape(r.get("therapeutic_window_tier", "")),
@@ -3192,7 +3204,7 @@ def _build_therapeutic_window_report_section(
             lines.extend(
                 [
                     "",
-                    "##### 上位 `putative_tumor_intrinsic` 候補（`adc_eligible` 優先・最大12件）",
+                    "##### 上位 `putative_tumor_intrinsic` 候補（`adc_primary_screen_pass` 優先・最大12件）",
                     "",
                     _markdown_table(
                         [
@@ -3201,8 +3213,9 @@ def _build_therapeutic_window_report_section(
                             "log2_tpm_p1_diff*",
                             "最大TPM",
                             "モダリティ分類",
-                            "ADC適格",
-                            "CAR-T適格",
+                            "ADC一次通過",
+                            "CAR-T一次通過",
+                            "CAR-T腫瘍内在通過",
                             "TCGA分類",
                             "OS分類",
                             "標準ティア",
@@ -3211,8 +3224,8 @@ def _build_therapeutic_window_report_section(
                         ti_rows,
                     ),
                     "",
-                    "> `*` `log2_tpm_p1_diff` は同一単位 `log2(TPM_tumor+1) - log2(TPM_normal+1)` の疑似カウント発現比であり、統計的発現変動解析（DE fold change）ではありません。全候補とも `extracellular_access_verified=False`（計算予測段階）であり、抗体・CAR-T 開発前に独立した細胞外ドメインのトポロジーおよびエピトープ検証が必須です。",
-                    "> **非正規/細胞内注記**: `CEP55`/`SOX11` は HPA 局在が `Uncertain` のため `validated_plasma_membrane` および正規抗体標的から除外されています。`RAPSN`/`HMMR`/`PRAME` も `noncanonical_or_intracellular`（`adc_eligible=False`, `cart_eligible=False`）として分離しています（ただし `PRAME` は細胞外エピトープ報告 **PubMed 29029482** とペプチド-HLA 標的化に関する文献注記 `special_literature_epitope_note` を保持し、検証済み ADC/CAR-T 標的とは扱いません）。",
+                    "> `*` `log2_tpm_p1_diff` は同一単位 `log2(TPM_tumor+1) - log2(TPM_normal+1)` の疑似カウント発現比であり、統計的発現変動解析（DE fold change）ではありません。全候補とも `extracellular_access_verified=False`（一次計算スクリーニング段階）であり、抗体・CAR-T 開発前に独立した細胞外ドメインのトポロジーおよびエピトープ検証が必須です。",
+                    "> **非正規/細胞内注記**: `CEP55`/`SOX11` は HPA 局在が `Uncertain` のため `validated_plasma_membrane` および正規抗体標的から除外されています。`RAPSN`/`HMMR`/`PRAME` も `noncanonical_or_intracellular`（`adc_primary_screen_pass=False`, `cart_primary_screen_pass=False`, `cart_tumor_intrinsic_screen_pass=False`）として分離しています（ただし `PRAME` は細胞外エピトープ報告 **PubMed 29029482** とペプチド-HLA 標的化に関する文献注記 `special_literature_epitope_note` を保持し、検証済み ADC/CAR-T 標的とは扱いません）。",
                 ]
             )
 
@@ -3227,8 +3240,9 @@ def _build_therapeutic_window_report_section(
                     _fmt_float(r.get("target_os_rho_caf"), digits=2),
                     _fmt_float(r.get("vital_max_tpm"), digits=2),
                     _md_escape(r.get("antigen_modality_class", "")),
-                    "✓" if bool(r.get("adc_eligible", False)) else "－",
-                    "✓" if bool(r.get("cart_eligible", False)) else "－",
+                    "✓" if bool(r.get("adc_primary_screen_pass", False)) else "－",
+                    "✓" if bool(r.get("cart_primary_screen_pass", False)) else "－",
+                    "✓" if bool(r.get("cart_tumor_intrinsic_screen_pass", False)) else "－",
                     _md_escape(r.get("therapeutic_window_tier", "")),
                     _md_escape(r.get("therapeutic_window_tier_strict_ihc", r.get("therapeutic_window_tier", ""))),
                     "✓" if bool(r.get("is_clinical_positive_control", False)) else "－",
@@ -3248,8 +3262,9 @@ def _build_therapeutic_window_report_section(
                             "TARGET ρ_CAF",
                             "最大TPM",
                             "モダリティ分類",
-                            "ADC適格",
-                            "CAR-T適格",
+                            "ADC一次通過",
+                            "CAR-T一次通過",
+                            "CAR-T腫瘍内在通過",
                             "標準ティア",
                             "厳格IHCティア",
                             "臨床陽性対照",
@@ -3271,8 +3286,9 @@ def _build_therapeutic_window_report_section(
                     _md_escape(r.get("gene_symbol", "")),
                     "○" if bool(r.get("in_strict_hpa_surfaceome", False)) else "×",
                     _md_escape(r.get("antigen_modality_class", "")),
-                    "✓" if bool(r.get("adc_eligible", False)) else "－",
-                    "✓" if bool(r.get("cart_eligible", False)) else "－",
+                    "✓" if bool(r.get("adc_primary_screen_pass", False)) else "－",
+                    "✓" if bool(r.get("cart_primary_screen_pass", False)) else "－",
+                    "✓" if bool(r.get("cart_tumor_intrinsic_screen_pass", False)) else "－",
                     _md_escape(r.get("tcga_compartment_class", "")),
                     _md_escape(r.get("target_os_compartment_class", "")),
                     _fmt_float(r.get("vital_max_tpm"), digits=2),
@@ -3286,7 +3302,7 @@ def _build_therapeutic_window_report_section(
                     "##### 臨床陽性対照リカバリ一覧（23標的）",
                     "",
                     _markdown_table(
-                        ["遺伝子", "HPA厳格膜", "モダリティ分類", "ADC適格", "CAR-T適格", "TCGA分類", "OS分類", "最大TPM", "標準ティア"],
+                        ["遺伝子", "HPA厳格膜", "モダリティ分類", "ADC一次通過", "CAR-T一次通過", "CAR-T腫瘍内在通過", "TCGA分類", "OS分類", "最大TPM", "標準ティア"],
                         pc_rows,
                     ),
                 ]

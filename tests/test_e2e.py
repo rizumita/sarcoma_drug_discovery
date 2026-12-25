@@ -915,6 +915,13 @@ def test_e2e_with_therapeutic_window_mock_inputs(mock_workspace) -> None:
     assert "log2_tpm_p1_diff" in report_text
     assert "therapeutic_window_tier_strict_ihc" in report_text
     assert "partial_ihc_coverage" in report_text
+    assert "adc_primary_screen_pass" in report_text
+    assert "cart_primary_screen_pass" in report_text
+    assert "cart_tumor_intrinsic_screen_pass" in report_text
+    assert "n_adc_pass_patient_unmeasured" in report_text
+    assert "n_adc_pass_ihc_unmeasured" in report_text
+    assert "pan_sarcoma_proxy_for_MFS" in report_text
+    assert "adc_eligible" not in report_text and "cart_eligible" not in report_text
     assert "RSEM 生値から GTEx v10 TPM" in report_text or "NEVER subtracted" in report_text
     assert "GTEx v10" in report_text and "Human Protein Atlas (HPA)" in report_text
 
@@ -922,10 +929,13 @@ def test_e2e_with_therapeutic_window_mock_inputs(mock_workspace) -> None:
     surf_out = pd.read_csv(results / "surfaceome_adc_cart_targets.csv")
     assert "patient_measured" in surf_out.columns
     assert "patient_validated" not in surf_out.columns
+    assert "adc_eligible" not in surf_out.columns
+    assert "cart_eligible" not in surf_out.columns
     for col in (
         "antigen_modality_class",
-        "adc_eligible",
-        "cart_eligible",
+        "adc_primary_screen_pass",
+        "cart_primary_screen_pass",
+        "cart_tumor_intrinsic_screen_pass",
         "extracellular_access_verified",
         "tcga_compartment_class",
         "target_os_compartment_class",

@@ -1557,18 +1557,27 @@ def classify_compartment(
 def evaluate_adc_cart_eligibility(
     antigen_modality_class: str,
     therapeutic_window_tier: str,
+    compartment_class: str = "indeterminate",
 ) -> dict[str, bool]:
-    """Separate computational eligibility flags for ADC vs CAR-T.
+    """Separate computational primary screen-pass flags for ADC vs CAR-T.
 
-    - `adc_eligible`: requires `canonical_surface_antigen` AND `therapeutic_window_tier != 'High_Vital_Organ_Risk'`.
-    - `cart_eligible`: requires stricter `canonical_surface_antigen` AND `therapeutic_window_tier == 'Favorable'`.
-    Both remain computational candidates only (`extracellular_access_verified=False`).
+    IMPORTANT: All flags represent **computational primary screen pass only**
+    (`extracellular_access_verified=False`), NOT validated clinical/experimental eligibility:
+      - `adc_primary_screen_pass`: `canonical_surface_antigen` AND `therapeutic_window_tier != 'High_Vital_Organ_Risk'`.
+      - `cart_primary_screen_pass`: stricter `canonical_surface_antigen` AND `therapeutic_window_tier == 'Favorable'`.
+      - `cart_tumor_intrinsic_screen_pass`: `cart_primary_screen_pass` AND
+        `compartment_class == 'putative_tumor_intrinsic'` (explicitly separates CAF/stroma-enriched
+        targets such as `ADAM12` from direct tumor-cell-intrinsic CAR-T screen candidates).
     """
     is_canon = str(antigen_modality_class) == "canonical_surface_antigen"
     tier = str(therapeutic_window_tier)
+    adc_pass = bool(is_canon and tier in {"Favorable", "Moderate_Caution"})
+    cart_pass = bool(is_canon and tier == "Favorable")
+    cart_ti_pass = bool(cart_pass and str(compartment_class) == "putative_tumor_intrinsic")
     return {
-        "adc_eligible": bool(is_canon and tier in {"Favorable", "Moderate_Caution"}),
-        "cart_eligible": bool(is_canon and tier == "Favorable"),
+        "adc_primary_screen_pass": adc_pass,
+        "cart_primary_screen_pass": cart_pass,
+        "cart_tumor_intrinsic_screen_pass": cart_ti_pass,
     }
 
 
@@ -1857,10 +1866,11 @@ def build_part_b_surfaceome_table(
         rec["tcga_matched_subtype_gt_cohort_q75"] = tcga_gt_q75
         rec["patient_expressed_in_matched_subtype"] = bool(tcga_gt_med or os_expr_ge5)
 
-        # Separate ADC vs CAR-T computational eligibility & literature epitope notes.
+        # Separate ADC vs CAR-T computational primary screen-pass flags & literature epitope notes.
         elig = evaluate_adc_cart_eligibility(
             antigen_modality_class=str(rec.get("antigen_modality_class", "noncanonical_or_intracellular")),
             therapeutic_window_tier=str(rec["therapeutic_window_tier"]),
+            compartment_class=str(rec["compartment_class"]),
         )
         rec.update(elig)
         rec["extracellular_access_verified"] = False
@@ -1886,7 +1896,7 @@ def build_part_b_surfaceome_table(
     out_df["_t"] = out_df["therapeutic_window_tier"].map(tier_order).fillna(3)
     out_df["_c"] = out_df["compartment_class"].map(comp_order).fillna(6)
     out_df = out_df.sort_values(
-        ["patient_measured", "adc_eligible", "_c", "_t", "depmap_surface_screen_score"],
+        ["patient_measured", "adc_primary_screen_pass", "_c", "_t", "depmap_surface_screen_score"],
         ascending=[False, False, True, True, False],
         na_position="last",
     ).drop(columns=["_t", "_c"]).reset_index(drop=True)
@@ -2289,7 +2299,7 @@ def run_analyze_therapeutic_window(
     top_ti = (
         part_b_df[part_b_df["patient_measured"] & (part_b_df["compartment_class"] == "putative_tumor_intrinsic")]
         .sort_values(
-            ["adc_eligible", "therapeutic_window_tier", "depmap_best_subtype_log2_tpm_p1_diff_vs_vital_max"],
+            ["adc_primary_screen_pass", "therapeutic_window_tier", "depmap_best_subtype_log2_tpm_p1_diff_vs_vital_max"],
             ascending=[False, True, False],
         )
         .head(12)[
@@ -2303,8 +2313,9 @@ def run_analyze_therapeutic_window(
                 "therapeutic_window_tier_strict_ihc",
                 "surface_evidence_tier",
                 "antigen_modality_class",
-                "adc_eligible",
-                "cart_eligible",
+                "adc_primary_screen_pass",
+                "cart_primary_screen_pass",
+                "cart_tumor_intrinsic_screen_pass",
                 "extracellular_access_verified",
                 "patient_expressed_in_matched_subtype",
                 "tcga_sarc_rho_caf",
@@ -2326,8 +2337,9 @@ def run_analyze_therapeutic_window(
                 "therapeutic_window_tier_strict_ihc",
                 "surface_evidence_tier",
                 "antigen_modality_class",
-                "adc_eligible",
-                "cart_eligible",
+                "adc_primary_screen_pass",
+                "cart_primary_screen_pass",
+                "cart_tumor_intrinsic_screen_pass",
                 "tcga_sarc_rho_caf",
                 "tcga_sarc_rho_immune",
                 "is_clinical_positive_control",
@@ -2335,6 +2347,7 @@ def run_analyze_therapeutic_window(
         ]
         .to_dict(orient="records")
     )
+    adc_pass_df = part_b_df[part_b_df["adc_primary_screen_pass"]]
 
     audit: dict[str, Any] = {
         "schema_version": "1.0",
@@ -2429,8 +2442,20 @@ def run_analyze_therapeutic_window(
             "antigen_modality_counts": {
                 str(k): int(v) for k, v in part_b_df["antigen_modality_class"].value_counts().items()
             },
-            "n_adc_eligible": int(part_b_df["adc_eligible"].sum()),
-            "n_cart_eligible": int(part_b_df["cart_eligible"].sum()),
+            "n_adc_primary_pass": int(part_b_df["adc_primary_screen_pass"].sum()),
+            "n_adc_pass_patient_unmeasured": int((~adc_pass_df["patient_measured"]).sum()),
+            "n_adc_pass_ihc_unmeasured": int((adc_pass_df["hpa_vital_ihc_status"] != "measured").sum()),
+            "n_cart_primary_pass": int(part_b_df["cart_primary_screen_pass"].sum()),
+            "n_cart_tumor_intrinsic_pass": int(part_b_df["cart_tumor_intrinsic_screen_pass"].sum()),
+            "n_mfs_pan_sarcoma_proxy_rows": int((part_b_df["tcga_matched_depmap_subtype"] == "pan_sarcoma_proxy_for_MFS").sum()),
+            "screen_pass_policy": (
+                "`adc_primary_screen_pass`, `cart_primary_screen_pass`, and "
+                "`cart_tumor_intrinsic_screen_pass` indicate **computational primary screen pass only** "
+                "(`extracellular_access_verified=False`), NOT validated experimental or clinical eligibility. "
+                "`cart_tumor_intrinsic_screen_pass` additionally requires "
+                "`compartment_class == 'putative_tumor_intrinsic'`, distinguishing CAF/stroma-enriched "
+                "candidates such as `ADAM12` from direct tumor-cell-intrinsic CAR-T targets."
+            ),
             "n_extracellular_access_verified": int(part_b_df["extracellular_access_verified"].sum()),
             "window_tier_counts": {
                 str(k): int(v) for k, v in part_b_df["therapeutic_window_tier"].value_counts().items()
@@ -2450,8 +2475,9 @@ def run_analyze_therapeutic_window(
                 "n_validated_plasma_membrane": val_pm_pos,
                 "n_predicted_membrane_only": pred_only_pos,
                 "n_canonical_surface_antigen": int((pos_df["antigen_modality_class"] == "canonical_surface_antigen").sum()),
-                "n_adc_eligible": int(pos_df["adc_eligible"].sum()),
-                "n_cart_eligible": int(pos_df["cart_eligible"].sum()),
+                "n_adc_primary_pass": int(pos_df["adc_primary_screen_pass"].sum()),
+                "n_cart_primary_pass": int(pos_df["cart_primary_screen_pass"].sum()),
+                "n_cart_tumor_intrinsic_pass": int(pos_df["cart_tumor_intrinsic_screen_pass"].sum()),
                 "not_in_strict_hpa_surfaceome": not_hpa_pos,
             },
             "top_putative_tumor_intrinsic_candidates": top_ti,
@@ -2468,7 +2494,8 @@ def run_analyze_therapeutic_window(
                     "Subcellular topology & modality caveat: HPA subcellular immunofluorescence annotates some "
                     "intracellular/nuclear/cytoskeletal proteins (e.g., CEP55 [Uncertain], SOX11 [Uncertain], "
                     "RAPSN, HMMR, PRAME) with 'Plasma membrane' or 'CD markers'. These are classified "
-                    "`noncanonical_or_intracellular` with `adc_eligible=False`, `cart_eligible=False`, and "
+                    "`noncanonical_or_intracellular` with `adc_primary_screen_pass=False`, "
+                    "`cart_primary_screen_pass=False`, `cart_tumor_intrinsic_screen_pass=False`, and "
                     "`extracellular_access_verified=False`. Note: PRAME retains an explicit literature epitope "
                     "caveat (PubMed 29029482; peptide-HLA / extracellular epitope report)."
                 ),

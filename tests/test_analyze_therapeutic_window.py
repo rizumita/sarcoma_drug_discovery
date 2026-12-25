@@ -277,22 +277,32 @@ def test_hpa_surfaceome_excludes_uncertain_pm_and_separates_modality(tmp_path: P
     # PRAME retains explicit PubMed 29029482 literature epitope note.
     assert "29029482" in SPECIAL_LITERATURE_EPITOPE_NOTES["PRAME"]
 
-    # ADC vs CAR-T eligibility separation
-    assert evaluate_adc_cart_eligibility("canonical_surface_antigen", "Favorable") == {
-        "adc_eligible": True,
-        "cart_eligible": True,
+    # ADC vs CAR-T computational primary screen-pass separation (incl. tumor-intrinsic CAR-T flag)
+    assert evaluate_adc_cart_eligibility("canonical_surface_antigen", "Favorable", "putative_tumor_intrinsic") == {
+        "adc_primary_screen_pass": True,
+        "cart_primary_screen_pass": True,
+        "cart_tumor_intrinsic_screen_pass": True,
     }
-    assert evaluate_adc_cart_eligibility("canonical_surface_antigen", "Moderate_Caution") == {
-        "adc_eligible": True,
-        "cart_eligible": False,
+    # CAF/stroma-enriched (e.g. ADAM12): passes primary CAR-T screen, NOT tumor-intrinsic CAR-T screen!
+    assert evaluate_adc_cart_eligibility("canonical_surface_antigen", "Favorable", "caf_stroma_enriched") == {
+        "adc_primary_screen_pass": True,
+        "cart_primary_screen_pass": True,
+        "cart_tumor_intrinsic_screen_pass": False,
     }
-    assert evaluate_adc_cart_eligibility("canonical_surface_antigen", "High_Vital_Organ_Risk") == {
-        "adc_eligible": False,
-        "cart_eligible": False,
+    assert evaluate_adc_cart_eligibility("canonical_surface_antigen", "Moderate_Caution", "putative_tumor_intrinsic") == {
+        "adc_primary_screen_pass": True,
+        "cart_primary_screen_pass": False,
+        "cart_tumor_intrinsic_screen_pass": False,
     }
-    assert evaluate_adc_cart_eligibility("noncanonical_or_intracellular", "Favorable") == {
-        "adc_eligible": False,
-        "cart_eligible": False,
+    assert evaluate_adc_cart_eligibility("canonical_surface_antigen", "High_Vital_Organ_Risk", "putative_tumor_intrinsic") == {
+        "adc_primary_screen_pass": False,
+        "cart_primary_screen_pass": False,
+        "cart_tumor_intrinsic_screen_pass": False,
+    }
+    assert evaluate_adc_cart_eligibility("noncanonical_or_intracellular", "Favorable", "putative_tumor_intrinsic") == {
+        "adc_primary_screen_pass": False,
+        "cart_primary_screen_pass": False,
+        "cart_tumor_intrinsic_screen_pass": False,
     }
 
 
@@ -437,17 +447,22 @@ def test_part_b_schema_matched_subtype_and_zero_raw_rsem_tpm_subtraction() -> No
     assert ts["tcga_matched_depmap_subtype"] == "LMS"
     assert ts["target_os_log2_tpm_p1_diff_vs_vital_max"] == pytest.approx(5.0)
     assert bool(ts["patient_expressed_in_matched_subtype"]) is True
-    # Missing IHC -> Moderate_Caution -> adc_eligible=True, cart_eligible=False!
+    # Missing IHC -> Moderate_Caution -> adc_primary_screen_pass=True, cart_primary_screen_pass=False!
+    assert "adc_eligible" not in out.columns
+    assert "cart_eligible" not in out.columns
+    assert "cart_tumor_intrinsic_screen_pass" in out.columns
     assert ts["therapeutic_window_tier"] == "Moderate_Caution"
-    assert bool(ts["adc_eligible"]) is True
-    assert bool(ts["cart_eligible"]) is False
+    assert bool(ts["adc_primary_screen_pass"]) is True
+    assert bool(ts["cart_primary_screen_pass"]) is False
+    assert bool(ts["cart_tumor_intrinsic_screen_pass"]) is False
     # Constant OS vector -> zero std -> spearman NaN -> target_os_compartment_class MUST be indeterminate!
     assert ts["target_os_compartment_class"] == "indeterminate"
 
     cep = out.loc[out["gene_symbol"] == "CEP55"].iloc[0]
     assert cep["antigen_modality_class"] == "noncanonical_or_intracellular"
-    assert bool(cep["adc_eligible"]) is False
-    assert bool(cep["cart_eligible"]) is False
+    assert bool(cep["adc_primary_screen_pass"]) is False
+    assert bool(cep["cart_primary_screen_pass"]) is False
+    assert bool(cep["cart_tumor_intrinsic_screen_pass"]) is False
     assert bool(cep["extracellular_access_verified"]) is False
 
 
