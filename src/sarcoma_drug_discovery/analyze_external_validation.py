@@ -27,7 +27,7 @@ from sarcoma_drug_discovery.analyze_confounders import (
 )
 from sarcoma_drug_discovery.config import PipelineConfig
 from sarcoma_drug_discovery.fetch_data import compute_sha256
-from sarcoma_drug_discovery.preprocess import parse_gene_column
+from sarcoma_drug_discovery.preprocess import build_modality_cohort, parse_gene_column
 
 logger = logging.getLogger(__name__)
 
@@ -470,83 +470,32 @@ def map_external_to_depmap(
     return out[out["ModelID"] != ""].copy()
 
 
-def _deduplicate_models_by_patient(
-    model_ids: Sequence[str],
-    model_df: pd.DataFrame,
-    preferred_ids: set[str],
-) -> list[str]:
-    m = model_df.copy()
-    m["ModelID"] = m["ModelID"].astype(str).str.strip()
-    m = m.drop_duplicates(subset=["ModelID"]).set_index("ModelID")
-
-    groups: dict[str, list[str]] = {}
-    no_patient: list[str] = []
-    for mid in sorted(set(str(x).strip() for x in model_ids)):
-        if mid not in m.index:
-            continue
-        pid = m.loc[mid, "PatientID"] if "PatientID" in m.columns else np.nan
-        if pd.isna(pid) or not str(pid).strip():
-            no_patient.append(mid)
-        else:
-            groups.setdefault(str(pid).strip(), []).append(mid)
-
-    kept = list(no_patient)
-    for _, members in sorted(groups.items()):
-        # Prefer ModelID already selected in preprocess_summary.json, else lexicographically first.
-        chosen = sorted(members, key=lambda x: (0 if x in preferred_ids else 1, x))[0]
-        kept.append(chosen)
-    return sorted(kept)
-
-
 def classify_external_cohorts(
-    model_ids: Sequence[str],
+    auc_matrix: pd.DataFrame,
     model_df: pd.DataFrame,
     config: PipelineConfig,
-    preferred_ids: set[str],
 ) -> dict[str, list[str]]:
-    """Build sarcoma/subtype/control cohorts matching `config.cohort` rules."""
-    ids = (
-        _deduplicate_models_by_patient(model_ids, model_df, preferred_ids)
-        if config.cohort.deduplicate_by_patient
-        else sorted(set(str(x).strip() for x in model_ids))
-    )
-    m = model_df.copy()
-    m["ModelID"] = m["ModelID"].astype(str).str.strip()
-    m = m.drop_duplicates(subset=["ModelID"]).set_index("ModelID")
+    """Build sarcoma/subtype/control cohorts reusing `preprocess.build_modality_cohort`.
 
-    s_lineages = {x.strip().lower() for x in config.cohort.sarcoma_lineages}
-    excl_diseases = {x.strip().lower() for x in config.cohort.exclude_primary_diseases}
-    excl_types = {x.strip().lower() for x in config.cohort.exclude_model_types}
-    ctrl_excl_lineages = {x.strip().lower() for x in config.cohort.control_exclude_lineages}
+    Guarantees identical NaN handling (missing lineage excluded from control), exclusion filters,
+    patient deduplication order (lowest missing rate first), and subtype slugification.
+    """
+    if auc_matrix.empty or model_df.empty:
+        return {"pan_sarcoma": [], "ewing_excluded": [], "control": []}
 
-    pan_ids: list[str] = []
-    ctrl_ids: list[str] = []
-    subtypes: dict[str, list[str]] = {}
-
-    for mid in ids:
-        if mid not in m.index:
-            continue
-        row = m.loc[mid]
-        lineage = str(row.get("OncotreeLineage", "") or "").strip()
-        disease = str(row.get("OncotreePrimaryDisease", "") or "").strip()
-        mtype = str(row.get("DepmapModelType", "") or "").strip()
-        if disease.lower() in excl_diseases or mtype.lower() in excl_types:
-            continue
-        if lineage.lower() in s_lineages:
-            pan_ids.append(mid)
-            slug = _slugify_disease(disease)
-            subtypes.setdefault(slug, []).append(mid)
-        elif lineage.lower() not in ctrl_excl_lineages and lineage:
-            ctrl_ids.append(mid)
-
-    ewing_ids = set(subtypes.get("ewing_sarcoma", []))
+    info = build_modality_cohort(model_df, auc_matrix, config)
+    all_subtypes: dict[str, dict[str, object]] = info["all_subtypes"]  # type: ignore[assignment]
+    pan_ids = list(all_subtypes.get("pan_sarcoma", {}).get("model_ids", []))  # type: ignore[arg-type]
+    ewing_set = set(all_subtypes.get("ewing_sarcoma", {}).get("model_ids", []))  # type: ignore[arg-type]
     out: dict[str, list[str]] = {
         "pan_sarcoma": sorted(pan_ids),
-        "ewing_excluded": sorted([x for x in pan_ids if x not in ewing_ids]),
-        "control": sorted(ctrl_ids),
+        "ewing_excluded": sorted([x for x in pan_ids if x not in ewing_set]),
+        "control": sorted(info["control_ids"]),  # type: ignore[arg-type]
     }
-    for slug, members in subtypes.items():
-        out[slug] = sorted(members)
+    for slug, entry in all_subtypes.items():
+        if slug == "pan_sarcoma":
+            continue
+        out[slug] = sorted(entry["model_ids"])  # type: ignore[arg-type]
     return out
 
 
@@ -605,9 +554,10 @@ def evaluate_external_dataset(
     crispr_gpx4: pd.Series | None = None,
     crispr_seleno: pd.Series | None = None,
     *,
+    has_prism_reference: bool = True,
     include_subtype_means: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Evaluate external drug sensitivity matrix with strict non-PRISM independence split."""
+    """Evaluate external drug sensitivity matrix with strict PRISM overlap / non-PRISM split."""
     ext_cfg = config.statistics.external_validation
     min_s = ext_cfg.min_samples_sarcoma
     min_c = ext_cfg.min_samples_control
@@ -633,13 +583,20 @@ def evaluate_external_dataset(
 
     for cohort in eval_cohorts:
         is_indep_cohort = cohort.endswith("_non_prism_independent")
-        base_cohort = cohort.replace("_non_prism_independent", "")
+        is_overlap_cohort = cohort.endswith("_prism_overlap")
+        is_split_cohort = is_indep_cohort or is_overlap_cohort
+        if is_indep_cohort:
+            base_cohort = cohort.replace("_non_prism_independent", "")
+        elif is_overlap_cohort:
+            base_cohort = cohort.replace("_prism_overlap", "")
+        else:
+            base_cohort = cohort
         base_ids = [m for m in cohorts.get(base_cohort, []) if m in auc_mat.index]
 
         for drug in canon_targets:
             present = drug in auc_mat.columns
             if not present:
-                if cohort in {"pan_sarcoma", "ewing_sarcoma"}:
+                if not is_split_cohort and cohort in {"pan_sarcoma", "ewing_sarcoma"}:
                     ov_rows.append(
                         {
                             "dataset": dataset_label,
@@ -647,10 +604,10 @@ def evaluate_external_dataset(
                             "drug_name": drug,
                             "status": "not_in_dataset",
                             "n_external_sarcoma": 0,
-                            "n_prism_overlap_any": 0,
-                            "n_prism_overlap_same_drug": 0,
-                            "n_independent_non_prism_any": 0,
-                            "n_independent_non_prism_same_drug": 0,
+                            "n_prism_overlap_any": 0 if has_prism_reference else np.nan,
+                            "n_prism_overlap_same_drug": 0 if has_prism_reference else np.nan,
+                            "n_independent_non_prism_any": 0 if has_prism_reference else np.nan,
+                            "n_independent_non_prism_same_drug": 0 if has_prism_reference else np.nan,
                         }
                     )
                 res_rows.append(
@@ -671,26 +628,57 @@ def evaluate_external_dataset(
             base_tested = [m for m in base_ids if m in col_s.index]
             same_drug_prism = prism_per_drug.get(drug, set())
 
-            if not is_indep_cohort:
+            if not is_split_cohort:
                 s_ids = base_tested
-                ov_any = set(base_tested) & prism_any_ids
-                ov_same = set(base_tested) & same_drug_prism
-                ov_rows.append(
-                    {
-                        "dataset": dataset_label,
-                        "cohort": cohort,
-                        "drug_name": drug,
-                        "status": "evaluated",
-                        "n_external_sarcoma": int(len(base_tested)),
-                        "n_prism_overlap_any": int(len(ov_any)),
-                        "n_prism_overlap_same_drug": int(len(ov_same)),
-                        "n_independent_non_prism_any": int(len(base_tested) - len(ov_any)),
-                        "n_independent_non_prism_same_drug": int(len(base_tested) - len(ov_same)),
-                    }
-                )
+                if has_prism_reference:
+                    ov_any = set(base_tested) & prism_any_ids
+                    ov_same = set(base_tested) & same_drug_prism
+                    ov_rows.append(
+                        {
+                            "dataset": dataset_label,
+                            "cohort": cohort,
+                            "drug_name": drug,
+                            "status": "evaluated",
+                            "n_external_sarcoma": int(len(base_tested)),
+                            "n_prism_overlap_any": int(len(ov_any)),
+                            "n_prism_overlap_same_drug": int(len(ov_same)),
+                            "n_independent_non_prism_any": int(len(base_tested) - len(ov_any)),
+                            "n_independent_non_prism_same_drug": int(len(base_tested) - len(ov_same)),
+                        }
+                    )
+                else:
+                    ov_rows.append(
+                        {
+                            "dataset": dataset_label,
+                            "cohort": cohort,
+                            "drug_name": drug,
+                            "status": "prism_reference_missing",
+                            "n_external_sarcoma": int(len(base_tested)),
+                            "n_prism_overlap_any": np.nan,
+                            "n_prism_overlap_same_drug": np.nan,
+                            "n_independent_non_prism_any": np.nan,
+                            "n_independent_non_prism_same_drug": np.nan,
+                        }
+                    )
             else:
-                # Strictly exclude any cell line present in PRISM (overall cohort OR same drug).
-                s_ids = [m for m in base_tested if m not in prism_any_ids]
+                if not has_prism_reference:
+                    res_rows.append(
+                        {
+                            "dataset": dataset_label,
+                            "cohort": cohort,
+                            "drug_name": drug,
+                            "source_drug_name": src_map.get(drug, drug),
+                            "drug_group": drug_groups.get(drug, "spotlight"),
+                            "status": "prism_reference_missing",
+                            "n_sarcoma": 0,
+                            "n_control": len(ctrl_ids),
+                        }
+                    )
+                    continue
+                if is_overlap_cohort:
+                    s_ids = [m for m in base_tested if m in prism_any_ids]
+                else:
+                    s_ids = [m for m in base_tested if m not in prism_any_ids]
 
             c_ids = [m for m in ctrl_ids if m in col_s.index]
             n_s, n_c = len(s_ids), len(c_ids)
@@ -774,8 +762,9 @@ def evaluate_external_dataset(
             }
 
             if include_subtype_means:
+                s_id_set = set(s_ids)
                 for slug, out_col in _SUBTYPE_SLUG_TO_COL:
-                    m_sub = [x for x in cohorts.get(slug, []) if x in col_s.index]
+                    m_sub = [x for x in cohorts.get(slug, []) if x in s_id_set and x in col_s.index]
                     rec[out_col] = float(col_s.loc[m_sub].mean()) if m_sub else np.nan
                 if cohort == "pan_sarcoma":
                     if crispr_gpx4 is not None:
@@ -947,16 +936,12 @@ def run_analyze_external_validation(config: PipelineConfig, base_dir: Path) -> d
     model_fn = config.data.files.model.filename
     model_df = _read_optional_csv(raw_dir / model_fn) if model_fn else pd.DataFrame()
 
-    # Load preprocess summary for patient-dedup synchronization and PRISM cohort IDs.
+    # Load preprocess summary for PRISM reference overlap detection.
     summary_path = proc_dir / "preprocess_summary.json"
     summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else {}
-    preferred_ids: set[str] = set()
     prism_pan_ids: set[str] = set()
     if summary.get("cohorts"):
-        c_sub = summary["cohorts"].get("crispr", {}).get("subtypes", {})
         p_sub = summary["cohorts"].get("prism", {}).get("subtypes", {})
-        preferred_ids |= set(str(x) for x in c_sub.get("pan_sarcoma", {}).get("model_ids", []))
-        preferred_ids |= set(str(x) for x in summary["cohorts"].get("crispr", {}).get("control_ids", []))
         prism_pan_ids = set(str(x) for x in p_sub.get("pan_sarcoma", {}).get("model_ids", []))
 
     prism_matrix = _read_optional_csv(proc_dir / "prism_matrix.csv")
@@ -964,7 +949,13 @@ def run_analyze_external_validation(config: PipelineConfig, base_dir: Path) -> d
         prism_matrix = prism_matrix.set_index(prism_matrix.columns[0])
         prism_matrix.index = prism_matrix.index.astype(str).str.strip()
     prism_meta = _read_optional_csv(proc_dir / "prism_meta.csv")
+    has_prism_reference = bool(summary_path.exists() and prism_pan_ids)
     prism_any_ids, prism_per_drug = _compute_prism_presence(prism_matrix, prism_meta, prism_pan_ids)
+    if not has_prism_reference:
+        logger.warning(
+            "PRISM reference cohorts unavailable (missing preprocess_summary.json or empty pan_sarcoma); "
+            "overlap/independence splits will be marked 'prism_reference_missing'."
+        )
 
     # Load CRISPR GPX4 & seleno_core_score for functional correlation in CTRP v2.
     crispr_matrix = _read_optional_csv(proc_dir / "crispr_matrix.csv")
@@ -1018,11 +1009,15 @@ def run_analyze_external_validation(config: PipelineConfig, base_dir: Path) -> d
         mapped_ctrp = map_external_to_depmap(raw_ctrp, model_df, mode="ctrp")
         c_meta["sha256"] = compute_sha256(ctrp_path)
         c_meta["n_mapped_models"] = int(mapped_ctrp["ModelID"].nunique()) if not mapped_ctrp.empty else 0
-        c_cohorts = classify_external_cohorts(mapped_ctrp["ModelID"].unique().tolist(), model_df, config, preferred_ids)
+        auc_mat, ic50_mat, src_map = _aggregate_auc_matrix(mapped_ctrp)
+        c_cohorts = classify_external_cohorts(auc_mat, model_df, config)
         c_meta["n_sarcoma_dedup"] = int(len(c_cohorts.get("pan_sarcoma", [])))
         c_meta["n_control_dedup"] = int(len(c_cohorts.get("control", [])))
-        c_meta["n_sarcoma_non_prism"] = int(len([x for x in c_cohorts.get("pan_sarcoma", []) if x not in prism_any_ids]))
-        auc_mat, ic50_mat, src_map = _aggregate_auc_matrix(mapped_ctrp)
+        c_meta["n_sarcoma_non_prism"] = (
+            int(len([x for x in c_cohorts.get("pan_sarcoma", []) if x not in prism_any_ids]))
+            if has_prism_reference
+            else None
+        )
         ctrp_cov = _build_covs(c_cohorts)
         ctrp_df, ctrp_ov = evaluate_external_dataset(
             "CTRPv2",
@@ -1035,10 +1030,14 @@ def run_analyze_external_validation(config: PipelineConfig, base_dir: Path) -> d
             (
                 "pan_sarcoma",
                 "ewing_excluded",
+                "pan_sarcoma_prism_overlap",
+                "pan_sarcoma_non_prism_independent",
                 "ewing_sarcoma",
                 "osteosarcoma",
                 "rhabdomyosarcoma",
-                "pan_sarcoma_non_prism_independent",
+                "synovial_sarcoma",
+                "liposarcoma",
+                "undifferentiated_pleomorphic_sarcoma_malignant",
             ),
             ctrp_cov,
             config,
@@ -1046,6 +1045,7 @@ def run_analyze_external_validation(config: PipelineConfig, base_dir: Path) -> d
             prism_per_drug,
             crispr_gpx4=crispr_gpx4,
             crispr_seleno=crispr_seleno,
+            has_prism_reference=has_prism_reference,
             include_subtype_means=True,
         )
         for col in CTRP_OUT_COLS:
@@ -1068,11 +1068,15 @@ def run_analyze_external_validation(config: PipelineConfig, base_dir: Path) -> d
         mapped_g = map_external_to_depmap(raw_g, model_df, mode="gdsc")
         g_meta["sha256"] = compute_sha256(g_path)
         g_meta["n_mapped_models"] = int(mapped_g["ModelID"].nunique()) if not mapped_g.empty else 0
-        g_cohorts = classify_external_cohorts(mapped_g["ModelID"].unique().tolist(), model_df, config, preferred_ids)
+        auc_mat, ic50_mat, src_map = _aggregate_auc_matrix(mapped_g)
+        g_cohorts = classify_external_cohorts(auc_mat, model_df, config)
         g_meta["n_sarcoma_dedup"] = int(len(g_cohorts.get("pan_sarcoma", [])))
         g_meta["n_control_dedup"] = int(len(g_cohorts.get("control", [])))
-        g_meta["n_sarcoma_non_prism"] = int(len([x for x in g_cohorts.get("pan_sarcoma", []) if x not in prism_any_ids]))
-        auc_mat, ic50_mat, src_map = _aggregate_auc_matrix(mapped_g)
+        g_meta["n_sarcoma_non_prism"] = (
+            int(len([x for x in g_cohorts.get("pan_sarcoma", []) if x not in prism_any_ids]))
+            if has_prism_reference
+            else None
+        )
         g_cov = _build_covs(g_cohorts)
         g_df, g_ov = evaluate_external_dataset(
             label,
@@ -1084,14 +1088,17 @@ def run_analyze_external_validation(config: PipelineConfig, base_dir: Path) -> d
             drug_groups,
             (
                 "ewing_sarcoma",
-                "pan_sarcoma",
+                "ewing_sarcoma_prism_overlap",
                 "ewing_sarcoma_non_prism_independent",
+                "pan_sarcoma",
+                "pan_sarcoma_prism_overlap",
                 "pan_sarcoma_non_prism_independent",
             ),
             g_cov,
             config,
             prism_any_ids,
             prism_per_drug,
+            has_prism_reference=has_prism_reference,
             include_subtype_means=False,
         )
         for col in GDSC_OUT_COLS:
@@ -1120,6 +1127,7 @@ def run_analyze_external_validation(config: PipelineConfig, base_dir: Path) -> d
 
     audit: dict[str, Any] = {
         "enabled": True,
+        "has_prism_reference": has_prism_reference,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "sources": audit_sources,
         "n_ctrp_rows": int(len(ctrp_df)),

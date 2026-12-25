@@ -32,7 +32,7 @@ def test_load_ctrp_csv_converts_aac_polarity(tmp_path) -> None:
     assert np.isclose(df.loc[df["drug_name"] == "ML210", "auc"].iloc[0], 0.40)
 
 
-def test_map_external_to_depmap_priority_and_dedup() -> None:
+def test_map_external_to_depmap_priority_and_dedup_missing_rate() -> None:
     cfg = load_config("config.yaml")
     model_df = pd.DataFrame(
         [
@@ -79,26 +79,60 @@ def test_map_external_to_depmap_priority_and_dedup() -> None:
     assert list(mapped["ModelID"]) == ["ACH-1", "ACH-3", "ACH-2"]
     assert list(mapped["map_method"]) == ["sanger_model_id", "cosmic_id", "stripped_name"]
 
-    # Prefer ACH-2 during patient dedup if it was chosen in preprocess_summary
-    cohorts = classify_external_cohorts(mapped["ModelID"].tolist(), model_df, cfg, preferred_ids={"ACH-2"})
+    # Matches preprocess.py dedup: ACH-2 has lower missing rate than ACH-1 so ACH-2 wins.
+    auc_mat = pd.DataFrame(
+        {
+            "TALAZOPARIB": [0.3, 0.4, 0.7],
+            "OLAPARIB": [np.nan, 0.6, 0.8],
+        },
+        index=["ACH-1", "ACH-2", "ACH-3"],
+    )
+    cohorts = classify_external_cohorts(auc_mat, model_df, cfg)
     assert "ACH-2" in cohorts["pan_sarcoma"]
     assert "ACH-1" not in cohorts["pan_sarcoma"]
     assert "ACH-3" in cohorts["ewing_excluded"]
 
 
-def test_evaluate_external_dataset_strict_non_prism_split() -> None:
+def test_nan_lineage_excluded_from_control_cohort() -> None:
     cfg = load_config("config.yaml")
-    s_ov = ["S1", "S2", "S3"]
-    s_indep = ["S4", "S5", "S6", "S7"]
-    ctrl = [f"C{i}" for i in range(15)]
-    all_ids = s_ov + s_indep + ctrl
+    model_df = pd.DataFrame(
+        [
+            {"ModelID": "S1", "OncotreeLineage": "Bone", "OncotreePrimaryDisease": "Osteosarcoma"},
+            {"ModelID": "C_VALID", "OncotreeLineage": "Lung", "OncotreePrimaryDisease": "Lung Adenocarcinoma"},
+            {"ModelID": "C_NAN", "OncotreeLineage": np.nan, "OncotreePrimaryDisease": "Unknown"},
+            {"ModelID": "C_EMPTY", "OncotreeLineage": "   ", "OncotreePrimaryDisease": "Unknown"},
+        ]
+    )
+    auc_mat = pd.DataFrame({"RSL3": [0.3, 0.8, 0.75, 0.7]}, index=["S1", "C_VALID", "C_NAN", "C_EMPTY"])
+    cohorts = classify_external_cohorts(auc_mat, model_df, cfg)
+    assert cohorts["control"] == ["C_VALID"]
+    assert "C_NAN" not in cohorts["control"]
+    assert "C_EMPTY" not in cohorts["control"]
 
-    auc_vals = [0.25, 0.30, 0.28, 0.32, 0.35, 0.29, 0.31] + [0.80] * 15
+
+def test_subtype_means_strictly_scoped_and_overlap_evaluated() -> None:
+    cfg = load_config("config.yaml")
+    ew_ov = ["EW1", "EW2", "EW3"]
+    os_ov = ["OS1", "OS2", "OS3"]
+    os_indep = ["OS4", "OS5", "OS6"]
+    ew_indep = ["EW4", "EW5", "EW6"]
+    ctrl = [f"C{i}" for i in range(15)]
+    all_ids = ew_ov + os_ov + os_indep + ew_indep + ctrl
+
+    auc_vals = (
+        [0.20, 0.22, 0.24]  # ew_ov mean = 0.22
+        + [0.50, 0.52, 0.54]  # os_ov
+        + [0.60, 0.62, 0.64]  # os_indep
+        + [0.40, 0.42, 0.44]  # ew_indep mean = 0.42
+        + [0.85] * 15
+    )
     auc_mat = pd.DataFrame({"RSL3": auc_vals}, index=all_ids)
-    ic50_mat = pd.DataFrame({"RSL3": [0.1] * 7 + [5.0] * 15}, index=all_ids)
+    ic50_mat = pd.DataFrame({"RSL3": [0.1] * 12 + [5.0] * 15}, index=all_ids)
     cohorts = {
-        "pan_sarcoma": s_ov + s_indep,
-        "ewing_excluded": s_indep,
+        "pan_sarcoma": ew_ov + os_ov + os_indep + ew_indep,
+        "ewing_excluded": os_ov + os_indep,
+        "ewing_sarcoma": ew_ov + ew_indep,
+        "osteosarcoma": os_ov + os_indep,
         "control": ctrl,
     }
     res_df, ov_df = evaluate_external_dataset(
@@ -109,28 +143,80 @@ def test_evaluate_external_dataset_strict_non_prism_split() -> None:
         cohorts,
         ["RSL3", "FIN56"],
         {"RSL3": "gpx4_ferroptosis", "FIN56": "gpx4_ferroptosis"},
-        ("pan_sarcoma", "ewing_excluded", "pan_sarcoma_non_prism_independent"),
+        ("pan_sarcoma", "ewing_excluded", "pan_sarcoma_prism_overlap", "pan_sarcoma_non_prism_independent"),
         pd.DataFrame(),
         cfg,
-        prism_any_ids=set(s_ov),
-        prism_per_drug={"RSL3": {"S1", "S2"}},
+        prism_any_ids=set(ew_ov + os_ov),
+        prism_per_drug={"RSL3": set(ew_ov)},
+        has_prism_reference=True,
         include_subtype_means=True,
     )
     ov_r = ov_df[(ov_df["cohort"] == "pan_sarcoma") & (ov_df["drug_name"] == "RSL3")].iloc[0]
-    assert int(ov_r["n_external_sarcoma"]) == 7
-    assert int(ov_r["n_prism_overlap_any"]) == 3
-    assert int(ov_r["n_prism_overlap_same_drug"]) == 2
-    assert int(ov_r["n_independent_non_prism_any"]) == 4
+    assert int(ov_r["n_external_sarcoma"]) == 12
+    assert int(ov_r["n_prism_overlap_any"]) == 6
+    assert int(ov_r["n_prism_overlap_same_drug"]) == 3
+    assert int(ov_r["n_independent_non_prism_any"]) == 6
 
-    indep_r = res_df[(res_df["cohort"] == "pan_sarcoma_non_prism_independent") & (res_df["drug_name"] == "RSL3")].iloc[0]
-    assert indep_r["status"] == "evaluated"
-    assert int(indep_r["n_sarcoma"]) == 4
-    assert float(indep_r["mean_diff_auc"]) < -0.4
-    assert float(indep_r["ci95_low"]) <= float(indep_r["mean_diff_auc"]) <= float(indep_r["ci95_high"])
-    assert "targeted_panel_BH_FDR" in str(indep_r["fdr_scope"])
+    # Disjoint overlap + independent cohorts sum cleanly to pan_sarcoma
+    r_pan = res_df[(res_df["cohort"] == "pan_sarcoma") & (res_df["drug_name"] == "RSL3")].iloc[0]
+    r_excl = res_df[(res_df["cohort"] == "ewing_excluded") & (res_df["drug_name"] == "RSL3")].iloc[0]
+    r_ov = res_df[(res_df["cohort"] == "pan_sarcoma_prism_overlap") & (res_df["drug_name"] == "RSL3")].iloc[0]
+    r_indep = res_df[(res_df["cohort"] == "pan_sarcoma_non_prism_independent") & (res_df["drug_name"] == "RSL3")].iloc[0]
+    assert int(r_ov["n_sarcoma"]) + int(r_indep["n_sarcoma"]) == int(r_pan["n_sarcoma"])
+
+    # P1 #2 verification: subtype means are strictly scoped to each cohort's s_ids
+    assert np.isclose(float(r_pan["mean_ewing"]), 0.32)
+    assert pd.isna(r_excl["mean_ewing"])
+    assert np.isclose(float(r_ov["mean_ewing"]), 0.22)
+    assert np.isclose(float(r_indep["mean_ewing"]), 0.42)
 
     fin_r = res_df[(res_df["cohort"] == "pan_sarcoma") & (res_df["drug_name"] == "FIN56")].iloc[0]
     assert fin_r["status"] == "not_in_dataset"
+
+
+def test_missing_prism_reference_marks_independence_unknown(tmp_path) -> None:
+    cfg = load_config("config.yaml")
+    raw = tmp_path / "data" / "raw"
+    proc = tmp_path / "data" / "processed"
+    raw.mkdir(parents=True)
+    proc.mkdir(parents=True)
+
+    ctrl_ids = [f"C{i}" for i in range(12)]
+    s_ids = ["S1", "S2", "S3", "S4"]
+    model_rows = [
+        {"ModelID": m, "StrippedCellLineName": m, "OncotreeLineage": "Bone", "OncotreePrimaryDisease": "Osteosarcoma", "OncotreeSubtype": "Osteosarcoma"}
+        for m in s_ids
+    ] + [
+        {"ModelID": m, "StrippedCellLineName": m, "OncotreeLineage": "Lung", "OncotreePrimaryDisease": "Lung Adenocarcinoma", "OncotreeSubtype": "Lung Adenocarcinoma"}
+        for m in ctrl_ids
+    ]
+    pd.DataFrame(model_rows).to_csv(raw / "Model.csv", index=False)
+    ctrp_rows = [{"cell_line": m, "drug_name": "1S,3R-RSL-3", "aac": 0.7 if m in s_ids else 0.2} for m in s_ids + ctrl_ids]
+    pd.DataFrame(ctrp_rows).to_csv(raw / "mock_ctrp.csv", index=False)
+
+    cfg.data.files.model.filename = "Model.csv"
+    cfg.data.files.ctrp_v2.filename = "mock_ctrp.csv"
+    cfg.data.files.gdsc2.filename = None
+    cfg.data.files.gdsc1.filename = None
+    cfg.data.files.omics_expression.filename = None
+
+    # Intentionally omit preprocess_summary.json!
+    audit = run_analyze_external_validation(cfg, tmp_path)
+    assert audit["has_prism_reference"] is False
+    assert audit["sources"]["ctrp_v2"]["n_sarcoma_non_prism"] is None
+
+    ctrp_df = pd.read_csv(tmp_path / "results" / "external_ctrp_gpx4_validation.csv")
+    indep = ctrp_df[(ctrp_df["cohort"] == "pan_sarcoma_non_prism_independent") & (ctrp_df["drug_name"] == "RSL3")].iloc[0]
+    ov = ctrp_df[(ctrp_df["cohort"] == "pan_sarcoma_prism_overlap") & (ctrp_df["drug_name"] == "RSL3")].iloc[0]
+    assert indep["status"] == "prism_reference_missing"
+    assert ov["status"] == "prism_reference_missing"
+    assert int(indep["n_sarcoma"]) == 0
+
+    ov_df = pd.read_csv(tmp_path / "results" / "external_cell_line_overlap.csv")
+    ov_row = ov_df[(ov_df["cohort"] == "pan_sarcoma") & (ov_df["drug_name"] == "RSL3")].iloc[0]
+    assert ov_row["status"] == "prism_reference_missing"
+    assert pd.isna(ov_row["n_prism_overlap_any"])
+    assert pd.isna(ov_row["n_independent_non_prism_any"])
 
 
 def test_run_analyze_external_validation_missing_files_safe(tmp_path) -> None:

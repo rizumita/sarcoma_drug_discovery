@@ -2227,7 +2227,16 @@ def _build_external_validation_report_section(
     if not ctrp_df.empty:
         ev = ctrp_df[
             (ctrp_df["status"] == "evaluated")
-            & (ctrp_df["cohort"].isin(["pan_sarcoma", "ewing_excluded", "pan_sarcoma_non_prism_independent"]))
+            & (
+                ctrp_df["cohort"].isin(
+                    [
+                        "pan_sarcoma",
+                        "ewing_excluded",
+                        "pan_sarcoma_prism_overlap",
+                        "pan_sarcoma_non_prism_independent",
+                    ]
+                )
+            )
         ]
         if not ev.empty:
             rows: list[list[str]] = []
@@ -2266,7 +2275,16 @@ def _build_external_validation_report_section(
     if not gdsc_df.empty:
         ev = gdsc_df[
             (gdsc_df["status"] == "evaluated")
-            & (gdsc_df["cohort"].isin(["ewing_sarcoma", "ewing_sarcoma_non_prism_independent", "pan_sarcoma"]))
+            & (
+                gdsc_df["cohort"].isin(
+                    [
+                        "ewing_sarcoma",
+                        "ewing_sarcoma_prism_overlap",
+                        "ewing_sarcoma_non_prism_independent",
+                        "pan_sarcoma",
+                    ]
+                )
+            )
         ]
         if not ev.empty:
             rows = []

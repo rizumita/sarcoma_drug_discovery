@@ -305,13 +305,17 @@ def _build_subtype_groups(
     return groups
 
 
-def build_cohorts(
+def build_modality_cohort(
     model_df: pd.DataFrame,
-    crispr_matrix: pd.DataFrame,
-    prism_matrix: pd.DataFrame,
+    matrix: pd.DataFrame,
     config: PipelineConfig,
 ) -> dict[str, object]:
-    """Extract sarcoma & non-sarcoma solid tumor control cohorts per modality."""
+    """Extract sarcoma/subtype & non-sarcoma solid tumor control cohorts for one modality.
+
+    Shared by preprocess (`build_cohorts`) and Phase 3A external validation so NaN handling,
+    exclusion filters, patient deduplication order (lowest missing rate first), and subtype
+    slugification remain identical across datasets.
+    """
     df = model_df.copy()
     df["ModelID"] = df["ModelID"].astype(str).str.strip()
     for col in ("OncotreeLineage", "OncotreePrimaryDisease", "OncotreeSubtype"):
@@ -326,8 +330,6 @@ def build_cohorts(
     control_exclude_lineages = {l.strip().lower() for l in config.cohort.control_exclude_lineages}
 
     primary_lower = df["OncotreePrimaryDisease"].str.lower()
-    lineage_lower = df["OncotreeLineage"].str.lower()
-
     is_excluded_disease = primary_lower.isin(exclude_diseases)
     if exclude_model_types and "DepmapModelType" in df.columns:
         is_excluded_type = (
@@ -345,51 +347,70 @@ def build_cohorts(
         (eligible_lineage != "") & (~eligible_lineage.isin(control_exclude_lineages))
     ].copy()
 
-    def _process_modality(matrix: pd.DataFrame) -> dict[str, object]:
-        mod_ids = set(matrix.index.astype(str))
-        missing_rate = matrix.isna().mean(axis=1) if not matrix.empty else pd.Series(dtype=float)
+    mod_ids = set(matrix.index.astype(str))
+    missing_rate = matrix.isna().mean(axis=1) if not matrix.empty else pd.Series(dtype=float)
 
-        sarc_mod, sarc_dup = _deduplicate_models(
-            sarcoma_all, mod_ids, missing_rate, deduplicate=config.cohort.deduplicate_by_patient
-        )
-        ctrl_mod, ctrl_dup = _deduplicate_models(
-            control_all, mod_ids, missing_rate, deduplicate=config.cohort.deduplicate_by_patient
-        )
+    sarc_mod, sarc_dup = _deduplicate_models(
+        sarcoma_all, mod_ids, missing_rate, deduplicate=config.cohort.deduplicate_by_patient
+    )
+    ctrl_mod, ctrl_dup = _deduplicate_models(
+        control_all, mod_ids, missing_rate, deduplicate=config.cohort.deduplicate_by_patient
+    )
 
-        groups = _build_subtype_groups(sarc_mod, config)
-        valid_subtypes: dict[str, dict[str, object]] = {}
-        dropped_subtypes: dict[str, dict[str, object]] = {}
-        for slug, info in groups.items():
-            ids = info["model_ids"]
-            n_ids = len(ids)
-            entry = {
-                "label": info["label"],
-                "model_ids": ids,
-                "n_sarcoma": n_ids,
-            }
-            if n_ids >= config.cohort.min_samples_sarcoma:
-                valid_subtypes[slug] = entry
-            else:
-                dropped_subtypes[slug] = entry
-
-        return {
-            "control_ids": sorted(ctrl_mod["ModelID"].tolist()),
-            "n_control": int(len(ctrl_mod)),
-            "n_sarcoma_total": int(len(sarc_mod)),
-            "patient_duplicates_sarcoma": sarc_dup,
-            "patient_duplicates_control": ctrl_dup,
-            "subtypes": valid_subtypes,
-            "dropped_subtypes": dropped_subtypes,
+    groups = _build_subtype_groups(sarc_mod, config)
+    valid_subtypes: dict[str, dict[str, object]] = {}
+    dropped_subtypes: dict[str, dict[str, object]] = {}
+    all_subtypes: dict[str, dict[str, object]] = {}
+    for slug, info in groups.items():
+        ids = info["model_ids"]
+        n_ids = len(ids)
+        entry = {
+            "label": info["label"],
+            "model_ids": ids,
+            "n_sarcoma": n_ids,
         }
-
-    crispr_info = _process_modality(crispr_matrix)
-    prism_info = _process_modality(prism_matrix)
+        all_subtypes[slug] = entry
+        if n_ids >= config.cohort.min_samples_sarcoma:
+            valid_subtypes[slug] = entry
+        else:
+            dropped_subtypes[slug] = entry
 
     return {
+        "control_ids": sorted(ctrl_mod["ModelID"].tolist()),
+        "n_control": int(len(ctrl_mod)),
+        "n_sarcoma_total": int(len(sarc_mod)),
+        "patient_duplicates_sarcoma": sarc_dup,
+        "patient_duplicates_control": ctrl_dup,
+        "subtypes": valid_subtypes,
+        "dropped_subtypes": dropped_subtypes,
+        "all_subtypes": all_subtypes,
         "excluded_non_cancer_or_type": excluded_non_cancer_count,
+    }
+
+
+def build_cohorts(
+    model_df: pd.DataFrame,
+    crispr_matrix: pd.DataFrame,
+    prism_matrix: pd.DataFrame,
+    config: PipelineConfig,
+) -> dict[str, object]:
+    """Extract sarcoma & non-sarcoma solid tumor control cohorts per modality."""
+    crispr_full = build_modality_cohort(model_df, crispr_matrix, config)
+    prism_full = build_modality_cohort(model_df, prism_matrix, config)
+    keep_keys = (
+        "control_ids",
+        "n_control",
+        "n_sarcoma_total",
+        "patient_duplicates_sarcoma",
+        "patient_duplicates_control",
+        "subtypes",
+        "dropped_subtypes",
+    )
+    return {
+        "excluded_non_cancer_or_type": int(crispr_full["excluded_non_cancer_or_type"]),
         "deduplicate_by_patient": config.cohort.deduplicate_by_patient,
-        "crispr": crispr_info,
-        "prism": prism_info,
+        "crispr": {k: crispr_full[k] for k in keep_keys},
+        "prism": {k: prism_full[k] for k in keep_keys},
     }
 
 
