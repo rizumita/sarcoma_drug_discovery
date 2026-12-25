@@ -496,7 +496,7 @@ def load_tcga_sarc_bundle(
     clin_df["AGE_NUM"] = pd.to_numeric(clin_df[age_col], errors="coerce") if age_col else np.nan
     sex_col = "SEX" if "SEX" in clin_df.columns else ("GENDER" if "GENDER" in clin_df.columns else None)
     if sex_col:
-        sx = clin_df[sex_col].fillna("").astype(str).str.strip().str.lower()
+        sx = clin_df[sex_col].astype("object").fillna("").astype(str).str.strip().str.lower()
         clin_df["SEX_MALE"] = np.where(sx.isin({"male", "m"}), 1.0, np.where(sx.isin({"female", "f"}), 0.0, np.nan))
     else:
         clin_df["SEX_MALE"] = np.nan
@@ -506,7 +506,7 @@ def load_tcga_sarc_bundle(
         None,
     )
     if grade_col:
-        g_raw = clin_df[grade_col].fillna("").astype(str).str.strip()
+        g_raw = clin_df[grade_col].astype("object").fillna("").astype(str).str.strip()
         g_invalid = g_raw.str.lower().isin({"", "nan", "none", "na", "gx", "[not available]", "unknown", "not evaluated"})
         clin_df["GRADE_CAT"] = np.where(g_invalid, "", g_raw)
     else:

@@ -299,9 +299,9 @@ def test_survival_without_clinical_covariates_leaves_adj_nan_and_supports_grade(
     assert pd.isna(r_a["adj_events"])
     assert pd.notna(r_a["tme_adj_hr"])
 
-    # Part B: optional tumor grade column is picked up automatically
+    # Part B: optional tumor grade column is picked up automatically (independent of SEX)
     pat_b = pat_df.copy()
-    pat_b["TUMOR_GRADE"] = ["G3" if i % 2 == 0 else "G2" for i in range(len(pat_b))]
+    pat_b["TUMOR_GRADE"] = ["G3" if (i // 2) % 2 == 0 else "G2" for i in range(len(pat_b))]
     tb_b = _write_tarball(tmp_path / "with_grade.tar.gz", pat_b, smp_df, expr_df)
     clin_b, expr_b, _ = load_tcga_sarc_bundle(
         tb_b,
@@ -311,7 +311,10 @@ def test_survival_without_clinical_covariates_leaves_adj_nan_and_supports_grade(
     sv_b = compute_survival_table(clin_b, z_b, sig_meta_b, cfg)
     r_b = sv_b[(sv_b["endpoint"] == "OS") & (sv_b["signature"] == "seleno_core")].iloc[0]
     assert "grade(ref=" in str(r_b["adj_covariates"])
-    assert pd.notna(r_b["adj_hr"])
+    for col in ("adj_hr", "adj_ci95_low", "adj_ci95_high", "adj_p"):
+        assert np.isfinite(float(r_b[col]))
+    assert 0.0 < float(r_b["adj_ci95_low"]) <= float(r_b["adj_hr"]) <= float(r_b["adj_ci95_high"])
+    assert 0.0 <= float(r_b["adj_p"]) <= 1.0
 
 
 def test_download_cbioportal_study_tarball_is_byte_deterministic(tmp_path, monkeypatch) -> None:
