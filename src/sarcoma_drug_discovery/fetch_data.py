@@ -84,6 +84,8 @@ def validate_csv_file(
                 f"SHA-256 mismatch for {path.name}: expected {spec.sha256}, got {actual}"
             )
 
+    if path.suffix.lower() in {".rds", ".xlsx", ".xls"}:
+        return []
     if path.suffix.lower() in {".txt", ".tsv"}:
         header_df = pd.read_csv(path, sep="\t", comment="!", nrows=5)
     else:
@@ -159,6 +161,9 @@ def fetch_all_data(
         ("omics_mutations_hotspot", config.data.files.omics_mutations_hotspot, False, True),
         ("omics_cn", config.data.files.omics_cn, False, True),
         ("omics_fusion", config.data.files.omics_fusion, False, False),
+        ("ctrp_v2", config.data.files.ctrp_v2, False, False),
+        ("gdsc2", config.data.files.gdsc2, False, False),
+        ("gdsc1", config.data.files.gdsc1, False, False),
     ]
 
     manifest: dict[str, dict[str, object]] = {}

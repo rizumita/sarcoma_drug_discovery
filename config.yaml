@@ -89,6 +89,21 @@ data:
         - "RightGene"
         - "FFPM"
       sha256: null
+    ctrp_v2:
+      filename: "CTRPv2.rds"
+      url: "https://zenodo.org/api/records/3905470/files/CTRPv2.rds/content"
+      required_columns: []
+      sha256: null
+    gdsc2:
+      filename: "GDSC2_fitted_dose_response_27Oct23.xlsx"
+      url: "https://cog.sanger.ac.uk/cancerrxgene/GDSC_release8.5/GDSC2_fitted_dose_response_27Oct23.xlsx"
+      required_columns: []
+      sha256: null
+    gdsc1:
+      filename: "GDSC1_fitted_dose_response_27Oct23.xlsx"
+      url: "https://cog.sanger.ac.uk/cancerrxgene/GDSC_release8.5/GDSC1_fitted_dose_response_27Oct23.xlsx"
+      required_columns: []
+      sha256: null
 
 cohort:
   sarcoma_lineages:
@@ -260,6 +275,29 @@ statistics:
       - "Approved"
       - "Phase 3"
       - "Phase 2"
+  external_validation:
+    enabled: true
+    min_samples_sarcoma: 3
+    min_samples_control: 10
+    gpx4_ferroptosis_compounds:
+      - "1S,3R-RSL-3"
+      - "RSL3"
+      - "ML210"
+      - "ML162"
+      - "erastin"
+      - "FIN56"
+      - "pitavastatin"
+      - "fluvastatin"
+    repurposing_spotlight_drugs:
+      - "TALAZOPARIB"
+      - "OLAPARIB"
+      - "NIRAPARIB"
+      - "MELPHALAN"
+      - "METHOTREXATE"
+      - "TOPOTECAN"
+      - "TRIFLURIDINE"
+      - "VORELOXIN"
+      - "TRILACICLIB"
 
 approval:
   reference_csv: "data/reference/pmda_approved.csv"

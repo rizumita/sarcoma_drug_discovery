@@ -10,6 +10,7 @@ from typing import Any, Sequence
 from sarcoma_drug_discovery.analyze_biomarkers import run_analyze_biomarkers
 from sarcoma_drug_discovery.analyze_confounders import run_analyze_confounders
 from sarcoma_drug_discovery.analyze_drugs import run_analyze_drugs
+from sarcoma_drug_discovery.analyze_external_validation import run_analyze_external_validation
 from sarcoma_drug_discovery.analyze_fusions import run_analyze_fusions
 from sarcoma_drug_discovery.analyze_pathways import run_analyze_pathways
 from sarcoma_drug_discovery.analyze_pk import run_analyze_pk
@@ -35,6 +36,7 @@ ALL_STEPS = (
     "pathways",
     "dossiers",
     "sensitivity",
+    "external_val",
     "report",
 )
 
@@ -89,6 +91,8 @@ def run_pipeline(
             outputs["dossiers"] = run_generate_dossiers(config, base_dir)
         elif step == "sensitivity":
             outputs["sensitivity"] = run_analyze_sensitivity(config, base_dir)
+        elif step == "external_val":
+            outputs["external_val"] = run_analyze_external_validation(config, base_dir)
         elif step == "report":
             outputs["report"] = run_generate_report(
                 config,

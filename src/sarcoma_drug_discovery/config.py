@@ -61,6 +61,9 @@ class DataFilesConfig(BaseModel):
     omics_mutations_hotspot: FileSpec = Field(default_factory=FileSpec)
     omics_cn: FileSpec = Field(default_factory=FileSpec)
     omics_fusion: FileSpec = Field(default_factory=FileSpec)
+    ctrp_v2: FileSpec = Field(default_factory=FileSpec)
+    gdsc2: FileSpec = Field(default_factory=FileSpec)
+    gdsc1: FileSpec = Field(default_factory=FileSpec)
 
 
 class DataConfig(BaseModel):
@@ -302,6 +305,39 @@ class PathwayStatsConfig(BaseModel):
     )
 
 
+class ExternalValidationStatsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    min_samples_sarcoma: int = Field(default=3, ge=2)
+    min_samples_control: int = Field(default=10, ge=2)
+    gpx4_ferroptosis_compounds: list[str] = Field(
+        default_factory=lambda: [
+            "1S,3R-RSL-3",
+            "RSL3",
+            "ML210",
+            "ML162",
+            "erastin",
+            "FIN56",
+            "pitavastatin",
+            "fluvastatin",
+        ]
+    )
+    repurposing_spotlight_drugs: list[str] = Field(
+        default_factory=lambda: [
+            "TALAZOPARIB",
+            "OLAPARIB",
+            "NIRAPARIB",
+            "MELPHALAN",
+            "METHOTREXATE",
+            "TOPOTECAN",
+            "TRIFLURIDINE",
+            "VORELOXIN",
+            "TRILACICLIB",
+        ]
+    )
+
+
 class StatisticsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -318,6 +354,9 @@ class StatisticsConfig(BaseModel):
     confounders: ConfounderStatsConfig = Field(default_factory=ConfounderStatsConfig)
     fusions: FusionStatsConfig = Field(default_factory=FusionStatsConfig)
     pathways: PathwayStatsConfig = Field(default_factory=PathwayStatsConfig)
+    external_validation: ExternalValidationStatsConfig = Field(
+        default_factory=ExternalValidationStatsConfig
+    )
 
 
 class ApprovalConfig(BaseModel):

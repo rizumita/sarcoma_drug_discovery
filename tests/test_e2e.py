@@ -477,3 +477,60 @@ def test_e2e_with_sensitivity_step_generates_csvs_and_report_section(mock_worksp
 
     meta = json.loads((results / "run_metadata.json").read_text(encoding="utf-8"))
     assert meta["sensitivity_audit"]["enabled"] is True
+
+
+def test_e2e_with_external_validation_mock_csvs(mock_workspace) -> None:
+    root, cfg, info = mock_workspace
+    raw_dir = root / "data" / "raw"
+    # Build mock CTRP v2 & GDSC2 CSVs covering sarcoma + control models
+    all_ids = info["ewing_ids"] + info["osteo_ids"] + info["ctrl_ids"]
+    m_df = pd.read_csv(raw_dir / "Model.csv").set_index("ModelID")
+    name_col = (
+        "StrippedCellLineName"
+        if "StrippedCellLineName" in m_df.columns
+        else ("CellLineName" if "CellLineName" in m_df.columns else None)
+    )
+    if name_col is None:
+        m_df["StrippedCellLineName"] = m_df.index.astype(str)
+        m_df.reset_index().to_csv(raw_dir / "Model.csv", index=False)
+        name_col = "StrippedCellLineName"
+
+    ctrp_rows = []
+    gdsc_rows = []
+    for mid in all_ids:
+        cname = str(m_df.loc[mid, name_col])
+        is_sarc = mid not in set(info["ctrl_ids"])
+        ctrp_rows.append({"cell_line": cname, "drug_name": "1S,3R-RSL-3", "aac": 0.78 if is_sarc else 0.25})
+        gdsc_rows.append({"CELL_LINE_NAME": cname, "DRUG_NAME": "Talazoparib", "AUC": 0.30 if is_sarc else 0.85, "LN_IC50": -2.0 if is_sarc else 1.5})
+
+    pd.DataFrame(ctrp_rows).to_csv(raw_dir / "mock_ctrp.csv", index=False)
+    pd.DataFrame(gdsc_rows).to_csv(raw_dir / "mock_gdsc2.csv", index=False)
+    cfg.data.files.ctrp_v2.filename = "mock_ctrp.csv"
+    cfg.data.files.gdsc2.filename = "mock_gdsc2.csv"
+    cfg.data.files.gdsc1.filename = None
+
+    run_pipeline(
+        cfg,
+        root,
+        steps=("preprocess", "targets", "drugs", "confounders", "sensitivity", "external_val", "report"),
+    )
+
+    results = root / "results"
+    for fname in (
+        "external_ctrp_gpx4_validation.csv",
+        "external_gdsc_drug_validation.csv",
+        "external_cell_line_overlap.csv",
+        "external_validation_summary.png",
+    ):
+        p = results / fname
+        assert p.exists() and p.stat().st_size > 0
+
+    ctrp_out = pd.read_csv(results / "external_ctrp_gpx4_validation.csv")
+    rsl = ctrp_out[(ctrp_out["cohort"] == "pan_sarcoma") & (ctrp_out["drug_name"] == "RSL3")].iloc[0]
+    assert rsl["status"] == "evaluated"
+    assert float(rsl["mean_diff_auc"]) < -0.3
+
+    report_text = (results / "report.md").read_text(encoding="utf-8")
+    assert "独立外部検証サマリー（Phase 3A" in report_text
+    meta = json.loads((results / "run_metadata.json").read_text(encoding="utf-8"))
+    assert meta["external_val_audit"]["enabled"] is True

@@ -2205,6 +2205,135 @@ def _build_sensitivity_report_section(
     return lines
 
 
+def _build_external_validation_report_section(
+    external_audit: dict[str, Any],
+    ctrp_df: pd.DataFrame,
+    gdsc_df: pd.DataFrame,
+    overlap_df: pd.DataFrame,
+) -> list[str]:
+    """Render Phase 3A external validation summary tables in results/report.md."""
+    if not external_audit or (ctrp_df.empty and gdsc_df.empty):
+        return []
+
+    lines: list[str] = [
+        "",
+        "### 独立外部検証サマリー（Phase 3A: CTRP v2 & GDSC1/GDSC2）",
+        "",
+        "- 感度指標の統一符号規約: **AUC が低いほど肉腫が高感受性**（CTRP v2 ORCESTRA 版は `AUC = 1.0 - aac_recomputed`、GDSC1/2 は元の `AUC` を使用）。",
+        "- 外部図表: `external_validation_summary.png`",
+        "",
+    ]
+
+    if not ctrp_df.empty:
+        ev = ctrp_df[
+            (ctrp_df["status"] == "evaluated")
+            & (ctrp_df["cohort"].isin(["pan_sarcoma", "ewing_excluded", "pan_sarcoma_non_prism_independent"]))
+        ]
+        if not ev.empty:
+            rows: list[list[str]] = []
+            for _, r in ev.iterrows():
+                ci_str = (
+                    f"[{_fmt_float(r.get('ci95_low'), digits=3)}, {_fmt_float(r.get('ci95_high'), digits=3)}]"
+                    if pd.notna(r.get("ci95_low")) and pd.notna(r.get("ci95_high"))
+                    else "－"
+                )
+                rows.append(
+                    [
+                        str(r.get("cohort", "")),
+                        _md_escape(r.get("drug_name", "")),
+                        str(int(r["n_sarcoma"])) if pd.notna(r.get("n_sarcoma")) else "－",
+                        _fmt_float(r.get("mean_diff_auc"), digits=3),
+                        ci_str,
+                        _fmt_float(r.get("welch_p")),
+                        _fmt_float(r.get("panel_bh_fdr_welch")),
+                        _fmt_float(r.get("mwu_p")),
+                        _fmt_float(r.get("full_adj_p")),
+                        _fmt_float(r.get("crispr_gpx4_rho"), digits=2),
+                    ]
+                )
+            lines.extend(
+                [
+                    "#### CTRP v2 直接 `GPX4` 阻害剤・重複薬検証（`external_ctrp_gpx4_validation.csv`）",
+                    "",
+                    _markdown_table(
+                        ["コホート", "薬剤名", "肉腫n", "AUC差", "95% CI", "Welch p", "パネルFDR", "MWU p", "HC3全補正p", "GPX4 CRISPR ρ"],
+                        rows,
+                    ),
+                    "",
+                ]
+            )
+
+    if not gdsc_df.empty:
+        ev = gdsc_df[
+            (gdsc_df["status"] == "evaluated")
+            & (gdsc_df["cohort"].isin(["ewing_sarcoma", "ewing_sarcoma_non_prism_independent", "pan_sarcoma"]))
+        ]
+        if not ev.empty:
+            rows = []
+            for _, r in ev.iterrows():
+                ci_str = (
+                    f"[{_fmt_float(r.get('ci95_low'), digits=3)}, {_fmt_float(r.get('ci95_high'), digits=3)}]"
+                    if pd.notna(r.get("ci95_low")) and pd.notna(r.get("ci95_high"))
+                    else "－"
+                )
+                rows.append(
+                    [
+                        str(r.get("dataset", "")),
+                        str(r.get("cohort", "")),
+                        _md_escape(r.get("drug_name", "")),
+                        str(int(r["n_sarcoma"])) if pd.notna(r.get("n_sarcoma")) else "－",
+                        _fmt_float(r.get("mean_diff_auc"), digits=3),
+                        ci_str,
+                        _fmt_float(r.get("welch_p")),
+                        _fmt_float(r.get("panel_bh_fdr_welch")),
+                        _fmt_float(r.get("full_adj_p")),
+                        _fmt_ic50(r.get("sarcoma_median_ic50_uM")),
+                    ]
+                )
+            lines.extend(
+                [
+                    "#### GDSC2 / GDSC1 独立薬剤検証（`external_gdsc_drug_validation.csv`）",
+                    "",
+                    _markdown_table(
+                        ["データ", "コホート", "薬剤名", "肉腫n", "AUC差", "95% CI", "Welch p", "パネルFDR", "HC3全補正p", "IC50中央値"],
+                        rows,
+                    ),
+                    "",
+                ]
+            )
+
+    if not overlap_df.empty:
+        ov_show = overlap_df[
+            (overlap_df["status"] == "evaluated")
+            & (overlap_df["cohort"].isin(["pan_sarcoma", "ewing_sarcoma"]))
+        ]
+        if not ov_show.empty:
+            ov_rows = [
+                [
+                    str(r.get("dataset", "")),
+                    str(r.get("cohort", "")),
+                    _md_escape(r.get("drug_name", "")),
+                    str(int(r.get("n_external_sarcoma", 0))),
+                    str(int(r.get("n_prism_overlap_any", 0))),
+                    str(int(r.get("n_independent_non_prism_any", 0))),
+                ]
+                for _, r in ov_show.iterrows()
+            ]
+            lines.extend(
+                [
+                    "#### 外部データセット × PRISM 細胞株重複・独立株数（`external_cell_line_overlap.csv`）",
+                    "",
+                    _markdown_table(
+                        ["データ", "コホート", "薬剤名", "外部肉腫n", "PRISM重複n", "PRISM非重複独立n"],
+                        ov_rows,
+                    ),
+                    "",
+                ]
+            )
+
+    return lines
+
+
 def run_generate_report(
     config: PipelineConfig,
     base_dir: Path,
@@ -2287,6 +2416,13 @@ def run_generate_report(
     sens_slfn_df = _read_optional_csv(results_dir / "sensitivity_slfn11_stratified.csv")
     sens_gpx4_df = _read_optional_csv(results_dir / "sensitivity_gpx4_ewing_excluded.csv")
     sens_osteo_df = _read_optional_csv(results_dir / "sensitivity_osteosarcoma_qc_excluded.csv")
+    external_val_audit: dict[str, Any] = {}
+    ea_path = proc_dir / "external_val_audit.json"
+    if config.statistics.external_validation.enabled and ea_path.exists():
+        external_val_audit = json.loads(ea_path.read_text(encoding="utf-8"))
+    ext_ctrp_df = _read_optional_csv(results_dir / "external_ctrp_gpx4_validation.csv") if external_val_audit else pd.DataFrame()
+    ext_gdsc_df = _read_optional_csv(results_dir / "external_gdsc_drug_validation.csv") if external_val_audit else pd.DataFrame()
+    ext_ov_df = _read_optional_csv(results_dir / "external_cell_line_overlap.csv") if external_val_audit else pd.DataFrame()
     cohorts = summary["cohorts"]
     crispr_subtypes = cohorts["crispr"]["subtypes"]
     prism_subtypes = cohorts["prism"]["subtypes"]
@@ -2394,6 +2530,9 @@ def run_generate_report(
         pw_plot = results_dir / "pathway_selenocysteine_heatmap.png"
         plot_pathway_selenocysteine(pw_enrich_df, pw_seleno_df, pw_plot)
         generated["pathway_selenocysteine_heatmap"] = pw_plot
+
+    if external_val_audit and (results_dir / "external_validation_summary.png").exists():
+        generated["external_validation_summary"] = results_dir / "external_validation_summary.png"
 
     # 3. Markdown report (7 sections).
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -2582,6 +2721,9 @@ def run_generate_report(
     for omics_key, omics_info in biomarker_audit.get("input_files", {}).items():
         if isinstance(omics_info, dict) and omics_info.get("sha256"):
             input_hashes[omics_key] = str(omics_info["sha256"])
+    for ext_key, ext_info in external_val_audit.get("sources", {}).items():
+        if isinstance(ext_info, dict) and ext_info.get("sha256"):
+            input_hashes[ext_key] = str(ext_info["sha256"])
     if pk_audit.get("sha256"):
         input_hashes["pk_reference_csv"] = str(pk_audit["sha256"])
     if fusion_audit.get("sha256"):
@@ -2727,6 +2869,9 @@ def run_generate_report(
     sensitivity_section_lines = _build_sensitivity_report_section(
         sens_overlap_df, sens_slfn_df, sens_gpx4_df, sens_osteo_df
     )
+    external_val_section_lines = _build_external_validation_report_section(
+        external_val_audit, ext_ctrp_df, ext_gdsc_df, ext_ov_df
+    )
     fusion_citation_line = (
         f"- **DepMap 融合遺伝子**: `{fusion_audit['filename']}` (SHA-256: `{str(fusion_audit.get('sha256', ''))[:16]}...`)"
         if fusion_audit.get("filename")
@@ -2778,6 +2923,7 @@ def run_generate_report(
             *pathway_section_lines,
             *dossier_section_lines,
             *sensitivity_section_lines,
+            *external_val_section_lines,
             "",
             "## 6. 解析の限界（Limitations）と Phase 2 推奨事項",
             "",
@@ -2820,6 +2966,7 @@ def run_generate_report(
         "pathway_audit": pathway_audit,
         "dossier_audit": dossier_audit,
         "sensitivity_audit": sensitivity_audit,
+        "external_val_audit": external_val_audit,
         "exclusion_summary": {
             "excluded_non_cancer_or_type": cohorts.get("excluded_non_cancer_or_type", 0),
             "common_essentials_count": summary.get("common_essentials_count", 0),
