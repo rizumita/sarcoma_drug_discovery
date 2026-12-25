@@ -68,7 +68,7 @@ uv run sarcoma-pipeline --config config.yaml --steps preprocess targets drugs re
 uv run sarcoma-pipeline --config config.yaml --steps fetch --force-fetch
 ```
 
-利用可能な `--steps`: `fetch`, `preprocess`, `targets`, `drugs`, `secondary`, `biomarkers`, `pk`, `confounders`, `fusions`, `pathways`, `dossiers`, `report`
+利用可能な `--steps`: `fetch`, `preprocess`, `targets`, `drugs`, `secondary`, `biomarkers`, `pk`, `confounders`, `fusions`, `pathways`, `dossiers`, `sensitivity`, `report`
 
 （任意）臨床到達濃度（`unbound Cmax`）参照テーブルは Liston & Davis (*Clin Cancer Res* 2017, `PMC5511563`) + FDA 添付文書補完から生成できます：
 
@@ -94,6 +94,7 @@ uv run pytest -v
 - `fusion_cell_line_catalog.csv`, `fusion_rms_crispr_comparison.csv`, `fusion_rms_prism_comparison.csv`: 融合遺伝子カタログ・FP-RMS vs FN-RMS 層別化比較（`fusions` 実行時）
 - `pathway_enrichment_crispr.csv`, `pathway_selenocysteine_genes.csv`, `pathway_redox_drugs.csv`, `pathway_seleno_drug_correlations.csv`: キュレーション済み経路エンリッチメント・セレノシステイン/GPX4/Fe-S 深掘り・レドックス薬剤監査・依存性カップリング（`pathways` 実行時）
 - `dossiers/index.md`, `dossiers/dossier_{slug}.md`, `dossiers/dossier_{slug}.png`: 上位候補の臨床1ページ視覚ドシエ（`dossiers` 実行時）
+- `sensitivity_primary_secondary_overlap.csv`, `sensitivity_slfn11_stratified.csv`, `sensitivity_gpx4_ewing_excluded.csv`, `sensitivity_osteosarcoma_qc_excluded.csv`: Primary–Secondary 重複、`SLFN11` サブタイプ層別/調整、`GPX4`/セレノシステイン Ewing 除外感度分析（95% CI・HC3・パネルBH-FDR）、骨肉腫 QC 不一致株除外感度分析（`sensitivity` 実行時）
 - `report.md`: 臨床共有向けサマリーレポート（ポジティブコントロール確認・限界・引用情報含む）
 - `run_metadata.json`: 実行日時、`config.yaml` スナップショット、入力 SHA-256、除外件数、バージョン情報
 

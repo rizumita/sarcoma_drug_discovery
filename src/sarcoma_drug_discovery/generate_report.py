@@ -2046,6 +2046,165 @@ def _build_positive_control_section(
     return "\n".join(lines)
 
 
+def _build_sensitivity_report_section(
+    overlap_df: pd.DataFrame,
+    slfn_df: pd.DataFrame,
+    gpx4_df: pd.DataFrame,
+    osteo_df: pd.DataFrame,
+) -> list[str]:
+    """Render reproducible sensitivity analysis tables in results/report.md."""
+    if overlap_df.empty and slfn_df.empty and gpx4_df.empty and osteo_df.empty:
+        return []
+
+    lines: list[str] = [
+        "",
+        "### 感度分析・再現性検証サマリー（Sensitivity Analyses）",
+        "",
+    ]
+
+    if not overlap_df.empty:
+        ov_rows: list[list[str]] = []
+        for _, r in overlap_df.iterrows():
+            rate = r.get("overlap_rate_of_secondary")
+            rate_str = f"{float(rate) * 100:.0f}%" if pd.notna(rate) and np.isfinite(float(rate)) else "－"
+            val_str = "✓" if (pd.notna(r.get("sec_validated")) and bool(r.get("sec_validated"))) else "－"
+            fdr_val_str = "✓" if (pd.notna(r.get("sec_fdr_validated")) and bool(r.get("sec_fdr_validated"))) else "－"
+            ov_rows.append(
+                [
+                    str(r.get("cohort", "")),
+                    _md_escape(r.get("drug_name", "")),
+                    str(int(r["n_primary"])) if pd.notna(r.get("n_primary")) else "－",
+                    str(int(r["n_secondary"])) if pd.notna(r.get("n_secondary")) else "－",
+                    f"{int(r['n_overlap'])}/{int(r['n_secondary'])} ({rate_str})"
+                    if pd.notna(r.get("n_overlap")) and pd.notna(r.get("n_secondary")) and int(r["n_secondary"]) > 0
+                    else "0/0",
+                    _fmt_float(r.get("sec_auc_p_value")),
+                    _fmt_float(r.get("sec_auc_fdr")),
+                    _fmt_float(r.get("sec_auc_mwu_p")),
+                    val_str,
+                    fdr_val_str,
+                ]
+            )
+        lines.extend(
+            [
+                "#### Primary vs Secondary 細胞株重複（`sensitivity_primary_secondary_overlap.csv`）",
+                "",
+                _markdown_table(
+                    ["コホート", "薬剤名", "Pri n", "Sec n", "重複率", "Welch p", "BH-FDR(Welch由来)", "MWU p", "名目検証", "FDR検証"],
+                    ov_rows,
+                ),
+                "",
+            ]
+        )
+
+    if not slfn_df.empty:
+        sl_rows: list[list[str]] = []
+        for _, r in slfn_df.iterrows():
+            sl_rows.append(
+                [
+                    _md_escape(r.get("drug_name", "")),
+                    str(int(r["n_all"])) if pd.notna(r.get("n_all")) else "－",
+                    _fmt_float(r.get("spearman_rho_all"), digits=3),
+                    _fmt_float(r.get("spearman_p_all")),
+                    f"{int(r['n_ewing'])} / {_fmt_float(r.get('spearman_rho_ewing'), digits=3)} / {_fmt_float(r.get('spearman_p_ewing'))}"
+                    if pd.notna(r.get("n_ewing"))
+                    else "－",
+                    f"{int(r['n_non_ewing'])} / {_fmt_float(r.get('spearman_rho_non_ewing'), digits=3)} / {_fmt_float(r.get('spearman_p_non_ewing'))}"
+                    if pd.notna(r.get("n_non_ewing"))
+                    else "－",
+                    _fmt_float(r.get("subtype_adj_beta"), digits=3),
+                    _fmt_float(r.get("subtype_adj_p")),
+                    "○" if bool(r.get("in_biomarker_csv", False)) else "×",
+                ]
+            )
+        scope_note = str(slfn_df["fdr_scope"].iloc[0]) if "fdr_scope" in slfn_df.columns else ""
+        lines.extend(
+            [
+                "#### `SLFN11` サブタイプ層別化・調整後相関（`sensitivity_slfn11_stratified.csv`）",
+                "",
+                _markdown_table(
+                    ["薬剤名", "全体n", "全体ρ", "全体p", "Ewing (n/ρ/p)", "非Ewing (n/ρ/p)", "サブタイプ補正β", "補正p", "BM CSV"],
+                    sl_rows,
+                ),
+                "",
+                f"> FDR スコープ: `{scope_note}`（トランスクリプトーム全体ではなく検証パネル内 BH-FDR）。",
+                "",
+            ]
+        )
+
+    if not gpx4_df.empty:
+        g_rows: list[list[str]] = []
+        for _, r in gpx4_df.iterrows():
+            ci_str = (
+                f"[{_fmt_float(r.get('no_ewing_ci95_low'), digits=3)}, {_fmt_float(r.get('no_ewing_ci95_high'), digits=3)}]"
+                if pd.notna(r.get("no_ewing_ci95_low")) and pd.notna(r.get("no_ewing_ci95_high"))
+                else "－"
+            )
+            g_rows.append(
+                [
+                    _md_escape(r.get("gene_symbol", "")),
+                    _fmt_float(r.get("no_ewing_mean_diff"), digits=3),
+                    ci_str,
+                    _fmt_float(r.get("no_ewing_welch_p")),
+                    _fmt_float(r.get("no_ewing_panel_bh_fdr_welch")),
+                    _fmt_float(r.get("no_ewing_full_adj_beta"), digits=3),
+                    _fmt_float(r.get("no_ewing_full_adj_p")),
+                    _fmt_float(r.get("no_ewing_panel_bh_fdr_hc3_full")),
+                ]
+            )
+        scope_note = str(gpx4_df["fdr_scope"].iloc[0]) if "fdr_scope" in gpx4_df.columns else ""
+        lines.extend(
+            [
+                "#### `GPX4` / セレノシステイン軸 Ewing 除外感度分析（`sensitivity_gpx4_ewing_excluded.csv`）",
+                "",
+                _markdown_table(
+                    ["遺伝子", "Ewing除外diff", "95% CI (Welch)", "Welch p", "パネルFDR(Welch)", "HC3全補正β", "HC3全補正p", "パネルFDR(HC3)"],
+                    g_rows,
+                ),
+                "",
+                f"> FDR スコープ: `{scope_note}`（ゲノムワイドではなく対象パネル内 BH-FDR）。",
+                "",
+            ]
+        )
+
+    if not osteo_df.empty:
+        o_rows: list[list[str]] = []
+        for _, r in osteo_df.iterrows():
+            ci_str = (
+                f"[{_fmt_float(r.get('ci95_low_excl'), digits=3)}, {_fmt_float(r.get('ci95_high_excl'), digits=3)}]"
+                if pd.notna(r.get("ci95_low_excl")) and pd.notna(r.get("ci95_high_excl"))
+                else "－"
+            )
+            o_rows.append(
+                [
+                    _md_escape(r.get("gene_symbol", "")),
+                    _fmt_float(r.get("mean_all"), digits=3),
+                    _fmt_float(r.get("mean_excl"), digits=3),
+                    _fmt_float(r.get("delta_mean"), digits=3),
+                    ci_str,
+                    _fmt_float(r.get("welch_p_excl")),
+                    _fmt_float(r.get("panel_bh_fdr_excl")),
+                ]
+            )
+        excl_ids = str(osteo_df["excluded_model_ids"].iloc[0]) if "excluded_model_ids" in osteo_df.columns else "none"
+        scope_note = str(osteo_df["fdr_scope"].iloc[0]) if "fdr_scope" in osteo_df.columns else ""
+        lines.extend(
+            [
+                f"#### 骨肉腫 QC 不一致株（`{excl_ids}`）除外感度分析（`sensitivity_osteosarcoma_qc_excluded.csv`）",
+                "",
+                _markdown_table(
+                    ["遺伝子", "全OS平均", "除外後平均", "Δ平均", "95% CI (差)", "Welch p (除外後)", "パネルFDR"],
+                    o_rows,
+                ),
+                "",
+                f"> FDR スコープ: `{scope_note}`。",
+                "",
+            ]
+        )
+
+    return lines
+
+
 def run_generate_report(
     config: PipelineConfig,
     base_dir: Path,
@@ -2120,6 +2279,14 @@ def run_generate_report(
     da_path = proc_dir / "dossier_audit.json"
     if config.dossiers.enabled and da_path.exists():
         dossier_audit = json.loads(da_path.read_text(encoding="utf-8"))
+    sensitivity_audit: dict[str, Any] = {}
+    sens_a_path = proc_dir / "sensitivity_audit.json"
+    if sens_a_path.exists():
+        sensitivity_audit = json.loads(sens_a_path.read_text(encoding="utf-8"))
+    sens_overlap_df = _read_optional_csv(results_dir / "sensitivity_primary_secondary_overlap.csv")
+    sens_slfn_df = _read_optional_csv(results_dir / "sensitivity_slfn11_stratified.csv")
+    sens_gpx4_df = _read_optional_csv(results_dir / "sensitivity_gpx4_ewing_excluded.csv")
+    sens_osteo_df = _read_optional_csv(results_dir / "sensitivity_osteosarcoma_qc_excluded.csv")
     cohorts = summary["cohorts"]
     crispr_subtypes = cohorts["crispr"]["subtypes"]
     prism_subtypes = cohorts["prism"]["subtypes"]
@@ -2557,6 +2724,9 @@ def run_generate_report(
         pathway_audit, pw_enrich_df, pw_seleno_df, pw_redox_drugs_df, pw_couplings_df, config
     )
     dossier_section_lines = _build_dossier_report_section(dossier_audit)
+    sensitivity_section_lines = _build_sensitivity_report_section(
+        sens_overlap_df, sens_slfn_df, sens_gpx4_df, sens_osteo_df
+    )
     fusion_citation_line = (
         f"- **DepMap 融合遺伝子**: `{fusion_audit['filename']}` (SHA-256: `{str(fusion_audit.get('sha256', ''))[:16]}...`)"
         if fusion_audit.get("filename")
@@ -2607,6 +2777,7 @@ def run_generate_report(
             *fusion_section_lines,
             *pathway_section_lines,
             *dossier_section_lines,
+            *sensitivity_section_lines,
             "",
             "## 6. 解析の限界（Limitations）と Phase 2 推奨事項",
             "",
@@ -2648,6 +2819,7 @@ def run_generate_report(
         "fusion_audit": fusion_audit,
         "pathway_audit": pathway_audit,
         "dossier_audit": dossier_audit,
+        "sensitivity_audit": sensitivity_audit,
         "exclusion_summary": {
             "excluded_non_cancer_or_type": cohorts.get("excluded_non_cancer_or_type", 0),
             "common_essentials_count": summary.get("common_essentials_count", 0),

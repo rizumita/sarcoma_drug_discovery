@@ -450,3 +450,30 @@ def test_e2e_with_dossiers_step_generates_cards_and_report_links(mock_workspace)
     assert f"dossiers/{first['md_file']}" in report_text
     meta = json.loads((root / "results" / "run_metadata.json").read_text(encoding="utf-8"))
     assert meta["dossier_audit"]["n_dossiers"] == audit["n_dossiers"]
+
+
+def test_e2e_with_sensitivity_step_generates_csvs_and_report_section(mock_workspace) -> None:
+    root, cfg, _ = mock_workspace
+    run_pipeline(
+        cfg,
+        root,
+        steps=("preprocess", "targets", "drugs", "confounders", "dossiers", "sensitivity", "report"),
+    )
+
+    results = root / "results"
+    for fname in (
+        "sensitivity_primary_secondary_overlap.csv",
+        "sensitivity_slfn11_stratified.csv",
+        "sensitivity_gpx4_ewing_excluded.csv",
+        "sensitivity_osteosarcoma_qc_excluded.csv",
+    ):
+        p = results / fname
+        assert p.exists() and p.stat().st_size > 0
+
+    audit_path = root / "data" / "processed" / "sensitivity_audit.json"
+    assert audit_path.exists()
+    audit = json.loads(audit_path.read_text(encoding="utf-8"))
+    assert audit["enabled"] is True
+
+    meta = json.loads((results / "run_metadata.json").read_text(encoding="utf-8"))
+    assert meta["sensitivity_audit"]["enabled"] is True
