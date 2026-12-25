@@ -909,8 +909,31 @@ def test_e2e_with_therapeutic_window_mock_inputs(mock_workspace) -> None:
     report_text = (results / "report.md").read_text(encoding="utf-8")
     assert "正常臓器治療ウィンドウ・ADC/CAR-T 表面標的解析（Pillar 1: GTEx v10 + HPA）" in report_text
     assert "IHC 未測定" in report_text
+    assert "patient_measured" in report_text
+    assert "patient_validated" not in report_text
+    assert "putative_tumor_intrinsic" in report_text
+    assert "log2_tpm_p1_diff" in report_text
+    assert "therapeutic_window_tier_strict_ihc" in report_text
+    assert "partial_ihc_coverage" in report_text
     assert "RSEM 生値から GTEx v10 TPM" in report_text or "NEVER subtracted" in report_text
     assert "GTEx v10" in report_text and "Human Protein Atlas (HPA)" in report_text
+
+    # Confirm strict new columns in generated CSVs
+    surf_out = pd.read_csv(results / "surfaceome_adc_cart_targets.csv")
+    assert "patient_measured" in surf_out.columns
+    assert "patient_validated" not in surf_out.columns
+    for col in (
+        "antigen_modality_class",
+        "adc_eligible",
+        "cart_eligible",
+        "extracellular_access_verified",
+        "tcga_compartment_class",
+        "target_os_compartment_class",
+        "therapeutic_window_tier_strict_ihc",
+        "partial_ihc_coverage",
+    ):
+        assert col in surf_out.columns
+    assert not any("log2fc" in c.lower() for c in surf_out.columns)
 
     meta = json.loads((results / "run_metadata.json").read_text(encoding="utf-8"))
     assert meta["therapeutic_window_audit"]["research_use_only"] is True

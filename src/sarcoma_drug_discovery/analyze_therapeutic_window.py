@@ -194,6 +194,47 @@ HPA_RELIABILITY_ORDER: dict[str, int] = {
 }
 
 HPA_HIGH_CONFIDENCE_TIERS: frozenset[str] = frozenset({"Enhanced", "Supported", "Approved"})
+HPA_STRICT_HIGH_CONFIDENCE_TIERS: frozenset[str] = frozenset({"Enhanced", "Supported"})
+REQUIRED_CORE_IHC_ORGANS: frozenset[str] = frozenset({"Heart", "Brain", "Kidney", "Liver", "Lung"})
+MIN_IHC_ORGANS_FOR_FAVORABLE = 6
+HPA_LOCATION_RELIABILITY_COLS: tuple[str, ...] = ("Enhanced", "Supported", "Approved", "Uncertain")
+
+# Mapping from TCGA-SARC harmonized subtype to DepMap expression subtype column key.
+TCGA_TO_DEPMAP_SUBTYPE: dict[str, str] = {
+    "LMS": "LMS",
+    "DDLPS": "DDLPS",
+    "UPS": "UPS",
+    "SS": "SS",
+    "MPNST": "MPNST",
+    "MFS": "pan_sarcoma_proxy_for_MFS",
+}
+
+SPECIAL_LITERATURE_EPITOPE_NOTES: dict[str, str] = {
+    "PRAME": (
+        "HPA Protein class marks PRAME as noncanonical/intracellular (Predicted intracellular proteins; "
+        "not predicted membrane). Note: an extracellular epitope report exists in literature (PubMed 29029482), "
+        "alongside peptide-HLA (TCR-mimic/TCR-T) targeting — NOT a validated ADC/CAR-T target without independent "
+        "extracellular-domain topology and epitope-accessibility verification."
+    ),
+    "CEP55": (
+        "HPA subcellular Plasma membrane annotation is 'Uncertain' only and Protein class is "
+        "Predicted intracellular proteins; excluded from canonical antibody/CAR-T candidates."
+    ),
+    "SOX11": (
+        "HPA subcellular Plasma membrane annotation is 'Uncertain' only (Main location: Nucleoplasm) "
+        "and Protein class is Predicted intracellular proteins / Transcription factors; excluded from "
+        "canonical antibody/CAR-T candidates."
+    ),
+    "RAPSN": (
+        "HPA Protein class is Predicted intracellular proteins (cytoplasmic neuromuscular scaffold); "
+        "excluded from canonical antibody/CAR-T candidates."
+    ),
+    "HMMR": (
+        "HPA Protein class is Predicted intracellular proteins (CD marker annotation present, "
+        "but lacking Plasma membrane localization and predicted membrane protein class); excluded "
+        "from canonical antibody/CAR-T candidates."
+    ),
+}
 
 HPA_IHC_LEVEL_RANK: dict[str, int] = {
     "Not detected": 0,
@@ -241,17 +282,23 @@ SURFACEOME_TME_SIGNATURES: dict[str, tuple[str, ...]] = {
 
 _CROSS_PLATFORM_RULE = (
     "Strict cross-platform rule: Raw TCGA-SARC RSEM values (`rna_seq_v2_mrna`) are NEVER subtracted "
-    "from GTEx v10 TPM values. Only matched `log2(TPM+1)` fold-changes are computed for "
-    "TARGET-OS (`mrna_seq_tpm`) vs GTEx v10 TPM and DepMap (`OmicsExpressionProteinCodingGenesTPMLogp1`) "
-    "vs GTEx v10 TPM. TCGA-SARC validation uses strictly within-TCGA-SARC subtype enrichment "
-    "(`subtype_median - cohort_median`) and prevalence (`% > cohort median / Q75`)."
+    "from GTEx v10 TPM values. Only matched pseudocount expression ratios `log2_tpm_p1_diff` "
+    "(`log2(TPM_tumor + 1) - log2(TPM_normal + 1)`, NOT formal differential-expression fold changes) "
+    "are computed for TARGET-OS (`mrna_seq_tpm`) vs GTEx v10 TPM and DepMap "
+    "(`OmicsExpressionProteinCodingGenesTPMLogp1`) vs GTEx v10 TPM. TCGA-SARC assessment uses strictly "
+    "within-TCGA-SARC subtype enrichment (`subtype_median - cohort_median`) and prevalence "
+    "(`% > cohort median / Q75`)."
 )
 
 _MISSING_IHC_RULE = (
-    "Missing or unmeasured HPA normal IHC is NEVER treated as safe/`Not detected`. "
+    "Missing, unmeasured, or partial HPA normal IHC is NEVER treated as safe/`Not detected`. "
     "Genes lacking measured vital-organ IHC receive `hpa_vital_max_level='missing'`, "
     "`hpa_vital_max_reliability='unmeasured'`, `ihc_risk_flag='unmeasured'`, and cannot "
-    "be classified as `Favorable` (minimum tier is `Moderate_Caution`)."
+    "be classified as `Favorable` (minimum tier is `Moderate_Caution`). Genes with partial IHC "
+    f"coverage (<{MIN_IHC_ORGANS_FOR_FAVORABLE} vital organs or missing any core organ in "
+    f"{sorted(REQUIRED_CORE_IHC_ORGANS)}) receive `partial_ihc_coverage=True` and are capped at "
+    "`Moderate_Caution`. A stricter tier (`therapeutic_window_tier_strict_ihc`) excludes `Approved` "
+    "and counts only `Enhanced`/`Supported` as high-confidence IHC."
 )
 
 _BIOLOGICAL_CAVEAT_FXN = (
@@ -434,44 +481,92 @@ def load_hpa_surfaceome_annotations(
 ) -> pd.DataFrame:
     """Build strict HPA surfaceome annotation table indexed by uppercase gene_symbol.
 
-    Surfaceome definition:
-      - `validated_plasma_membrane`: 'Plasma membrane' in subcellular_location.tsv.zip
-        (`Main location` or `Additional location`).
+    Surfaceome & antigen modality definitions:
+      - `hpa_pm_reliability`: highest per-location reliability tier (`Enhanced`/`Supported`/`Approved`/`Uncertain`)
+        that specifically annotates `'Plasma membrane'` in `subcellular_location.tsv.zip`.
+      - `validated_plasma_membrane`: `'Plasma membrane'` present AND `hpa_pm_reliability` in
+        `{'Enhanced', 'Supported', 'Approved'}` (**NEVER `'Uncertain'`**).
       - `predicted_membrane_only`: NOT validated plasma membrane, AND
-        'Predicted membrane proteins' or 'CD markers' in proteinatlas.tsv.zip `Protein class`.
+        `'Predicted membrane proteins'` or `'CD markers'` in `proteinatlas.tsv.zip` `Protein class`.
+      - `uncertain_pm_only`: `'Plasma membrane'` present ONLY with `'Uncertain'` reliability and not
+        predicted membrane / CD marker.
+      - `antigen_modality_class`:
+          * `canonical_surface_antigen`: `is_predicted_membrane` AND (`is_validated_plasma_membrane` OR `is_cd_marker`)
+          * `predicted_membrane_unconfirmed_loc`: `is_predicted_membrane` without high-conf PM or CD marker
+          * `noncanonical_or_intracellular`: `not is_predicted_membrane`
     """
-    sub = _read_single_tsv_from_zip(
-        subcellular_zip,
-        usecols=["Gene name", "Reliability", "Main location", "Additional location"],
-    )
+    # Read full subcellular header first so optional per-location reliability columns are detected cleanly.
+    sub_all_cols = list(_read_single_tsv_from_zip(subcellular_zip, usecols=None).columns)
+    base_sub_cols = ["Gene name", "Reliability", "Main location", "Additional location"]
+    present_rel_cols = [c for c in HPA_LOCATION_RELIABILITY_COLS if c in sub_all_cols]
+    sub = _read_single_tsv_from_zip(subcellular_zip, usecols=base_sub_cols + present_rel_cols)
     sub["gene_symbol"] = sub["Gene name"].fillna("").astype(str).str.strip().str.upper()
     sub = sub[sub["gene_symbol"] != ""].copy()
-    sub["pm_main"] = sub["Main location"].astype("object").fillna("").astype(str).str.contains("Plasma membrane", case=False)
-    sub["pm_add"] = sub["Additional location"].astype("object").fillna("").astype(str).str.contains("Plasma membrane", case=False)
+    sub["pm_main"] = (
+        sub["Main location"].astype("object").fillna("").astype(str).str.contains("Plasma membrane", case=False)
+    )
+    sub["pm_add"] = (
+        sub["Additional location"].astype("object").fillna("").astype(str).str.contains("Plasma membrane", case=False)
+    )
     sub["pm_any"] = sub["pm_main"] | sub["pm_add"]
     sub["sub_rel_rank"] = sub["Reliability"].map(HPA_RELIABILITY_ORDER).fillna(0).astype(int)
+
+    # Determine per-row Plasma membrane-specific reliability tier.
+    if present_rel_cols:
+        pm_rel_vals: list[str] = []
+        for _, r in sub.iterrows():
+            matched_tier = "missing"
+            for tier_col in HPA_LOCATION_RELIABILITY_COLS:
+                if tier_col not in present_rel_cols:
+                    continue
+                val = r[tier_col]
+                if pd.notna(val) and "plasma membrane" in str(val).lower():
+                    matched_tier = tier_col
+                    break
+            pm_rel_vals.append(matched_tier)
+        sub["pm_rel_row"] = pm_rel_vals
+    else:
+        sub["pm_rel_row"] = [
+            (str(r["Reliability"]).strip() if pd.notna(r["Reliability"]) and str(r["Reliability"]).strip() else "missing")
+            if bool(r["pm_any"])
+            else "missing"
+            for _, r in sub.iterrows()
+        ]
+    sub["pm_rel_rank"] = sub["pm_rel_row"].map(HPA_RELIABILITY_ORDER).fillna(0).astype(int)
 
     sub_agg_records: list[dict[str, Any]] = []
     for sym, grp in sub.groupby("gene_symbol", sort=True):
         pm_any = bool(grp["pm_any"].any())
         pm_main = bool(grp["pm_main"].any())
         pm_add = bool(grp["pm_add"].any())
-        best_rel = "missing"
+
+        # Overall subcellular reliability (across any location).
+        rel_grp = grp.sort_values("sub_rel_rank", ascending=False)
+        raw_rel = rel_grp.iloc[0]["Reliability"]
+        overall_rel = str(raw_rel).strip() if pd.notna(raw_rel) and str(raw_rel).strip() else "missing"
+
+        # Plasma membrane-specific reliability (STRICT).
         if pm_any:
-            pm_grp = grp[grp["pm_any"]].sort_values("sub_rel_rank", ascending=False)
-            raw_rel = pm_grp.iloc[0]["Reliability"]
-            best_rel = str(raw_rel).strip() if pd.notna(raw_rel) and str(raw_rel).strip() else "missing"
+            pm_grp = grp[grp["pm_any"]].sort_values("pm_rel_rank", ascending=False)
+            pm_rel = str(pm_grp.iloc[0]["pm_rel_row"])
+            if pm_rel == "missing":
+                # Fallback if per-location columns didn't list PM despite Main/Additional location mentioning it.
+                raw_pm_rel = pm_grp.iloc[0]["Reliability"]
+                pm_rel = str(raw_pm_rel).strip() if pd.notna(raw_pm_rel) and str(raw_pm_rel).strip() else "missing"
         else:
-            rel_grp = grp.sort_values("sub_rel_rank", ascending=False)
-            raw_rel = rel_grp.iloc[0]["Reliability"]
-            best_rel = str(raw_rel).strip() if pd.notna(raw_rel) and str(raw_rel).strip() else "missing"
+            pm_rel = "missing"
+
+        # Strictly exclude 'Uncertain' (and missing) from validated_plasma_membrane!
+        is_validated_pm = bool(pm_any and pm_rel in HPA_HIGH_CONFIDENCE_TIERS)
         sub_agg_records.append(
             {
                 "gene_symbol": sym,
-                "is_plasma_membrane_main": pm_main,
-                "is_plasma_membrane_additional": pm_add,
-                "is_validated_plasma_membrane": pm_any,
-                "subcellular_reliability": best_rel,
+                "is_main_plasma_membrane": pm_main,
+                "is_additional_plasma_membrane": pm_add,
+                "is_plasma_membrane_any": pm_any,
+                "hpa_pm_reliability": pm_rel,
+                "is_validated_plasma_membrane": is_validated_pm,
+                "subcellular_reliability": overall_rel,
             }
         )
     sub_df = pd.DataFrame(sub_agg_records).set_index("gene_symbol")
@@ -504,26 +599,54 @@ def load_hpa_surfaceome_annotations(
     merged["protein_class"] = pa["protein_class"].reindex(all_genes).astype("object").fillna("").astype(str)
     merged["secretome_location"] = pa["Secretome location"].reindex(all_genes).astype("object").fillna("").astype(str)
     merged["hpa_gene_description"] = pa["Gene description"].reindex(all_genes).astype("object").fillna("").astype(str)
-    merged["is_plasma_membrane_main"] = sub_df["is_plasma_membrane_main"].reindex(all_genes).fillna(False).astype(bool)
-    merged["is_plasma_membrane_additional"] = (
-        sub_df["is_plasma_membrane_additional"].reindex(all_genes).fillna(False).astype(bool)
+    merged["is_main_plasma_membrane"] = (
+        sub_df["is_main_plasma_membrane"].reindex(all_genes).fillna(False).astype(bool)
+    )
+    merged["is_additional_plasma_membrane"] = (
+        sub_df["is_additional_plasma_membrane"].reindex(all_genes).fillna(False).astype(bool)
+    )
+    merged["is_plasma_membrane_any"] = (
+        sub_df["is_plasma_membrane_any"].reindex(all_genes).fillna(False).astype(bool)
+    )
+    merged["hpa_pm_reliability"] = (
+        sub_df["hpa_pm_reliability"].reindex(all_genes).astype("object").fillna("missing").astype(str)
     )
     merged["is_validated_plasma_membrane"] = (
         sub_df["is_validated_plasma_membrane"].reindex(all_genes).fillna(False).astype(bool)
     )
-    merged["subcellular_reliability"] = sub_df["subcellular_reliability"].reindex(all_genes).astype("object").fillna("missing").astype(str)
+    merged["subcellular_reliability"] = (
+        sub_df["subcellular_reliability"].reindex(all_genes).astype("object").fillna("missing").astype(str)
+    )
     merged["is_predicted_membrane"] = pa["is_predicted_membrane"].reindex(all_genes).fillna(False).astype(bool)
     merged["is_cd_marker"] = pa["is_cd_marker"].reindex(all_genes).fillna(False).astype(bool)
 
     tiers: list[str] = []
+    modalities: list[str] = []
     for _, row in merged.iterrows():
-        if bool(row["is_validated_plasma_membrane"]):
+        val_pm = bool(row["is_validated_plasma_membrane"])
+        pred_mem = bool(row["is_predicted_membrane"])
+        is_cd = bool(row["is_cd_marker"])
+        pm_any = bool(row["is_plasma_membrane_any"])
+
+        if val_pm:
             tiers.append("validated_plasma_membrane")
-        elif bool(row["is_predicted_membrane"]) or bool(row["is_cd_marker"]):
+        elif pred_mem or is_cd:
             tiers.append("predicted_membrane_only")
+        elif pm_any:
+            tiers.append("uncertain_pm_only")
         else:
             tiers.append("non_surface")
+
+        if pred_mem and (val_pm or is_cd):
+            modalities.append("canonical_surface_antigen")
+        elif pred_mem:
+            modalities.append("predicted_membrane_unconfirmed_loc")
+        else:
+            modalities.append("noncanonical_or_intracellular")
+
     merged["surface_evidence_tier"] = tiers
+    merged["antigen_modality_class"] = modalities
+    merged["extracellular_access_verified"] = False
     merged["in_strict_hpa_surfaceome"] = merged["surface_evidence_tier"].isin(
         {"validated_plasma_membrane", "predicted_membrane_only"}
     )
@@ -555,6 +678,7 @@ def summarize_hpa_normal_ihc(normal_ihc_zip: Path, target_genes: set[str] | None
     measured = ihc[ihc["level_rank"].notna()].copy()
     measured["level_rank"] = measured["level_rank"].astype(int)
     measured["is_reliable"] = measured["rel_clean"].isin(HPA_HIGH_CONFIDENCE_TIERS)
+    measured["is_strict_reliable"] = measured["rel_clean"].isin(HPA_STRICT_HIGH_CONFIDENCE_TIERS)
 
     records: list[dict[str, Any]] = []
     for sym, grp in measured.groupby("gene_symbol", sort=True):
@@ -582,9 +706,30 @@ def summarize_hpa_normal_ihc(normal_ihc_zip: Path, target_genes: set[str] | None
             reliable_max_rel = "unmeasured"
             reliable_max_organ = "missing"
 
+        # Restrict strictly to Enhanced/Supported (excluding Approved!).
+        srel_grp = grp[grp["is_strict_reliable"]]
+        if not srel_grp.empty:
+            stop = srel_grp.sort_values(["level_rank", "rel_rank"], ascending=[False, False]).iloc[0]
+            strict_max_level = str(stop["level_clean"])
+            strict_max_rel = str(stop["rel_clean"])
+            strict_organ_max = srel_grp.groupby("vital_organ")["level_rank"].max()
+            n_organs_strict_measured = int(len(strict_organ_max))
+            n_organs_strict_high = int((strict_organ_max >= 3).sum())
+            strict_core_ok = REQUIRED_CORE_IHC_ORGANS.issubset(set(strict_organ_max.index))
+        else:
+            strict_max_level = "missing"
+            strict_max_rel = "unmeasured"
+            n_organs_strict_measured = 0
+            n_organs_strict_high = 0
+            strict_core_ok = False
+
         # Organ-level counts (max level per vital organ).
         organ_max = grp.groupby("vital_organ")["level_rank"].max()
+        measured_organs = set(organ_max.index.tolist())
+        core_organs_measured = sorted(measured_organs & REQUIRED_CORE_IHC_ORGANS)
+        all_core_measured = REQUIRED_CORE_IHC_ORGANS.issubset(measured_organs)
         n_organs_measured = int(len(organ_max))
+        partial_coverage = bool((n_organs_measured < MIN_IHC_ORGANS_FOR_FAVORABLE) or (not all_core_measured))
         n_organs_high = int((organ_max >= 3).sum())
         n_organs_high_med = int((organ_max >= 2).sum())
         high_med_organs = sorted(organ_max[organ_max >= 2].index.tolist())
@@ -606,7 +751,15 @@ def summarize_hpa_normal_ihc(normal_ihc_zip: Path, target_genes: set[str] | None
                 "hpa_vital_reliable_max_level": reliable_max_level,
                 "hpa_vital_reliable_max_reliability": reliable_max_rel,
                 "hpa_vital_reliable_max_organ": reliable_max_organ,
+                "hpa_vital_strict_max_level": strict_max_level,
+                "hpa_vital_strict_max_reliability": strict_max_rel,
+                "hpa_vital_n_organs_strict_measured": n_organs_strict_measured,
+                "hpa_vital_n_organs_strict_high": n_organs_strict_high,
+                "hpa_vital_strict_all_core_measured": bool(strict_core_ok),
                 "hpa_vital_n_organs_measured": n_organs_measured,
+                "hpa_vital_core_organs_measured": ";".join(core_organs_measured),
+                "hpa_vital_all_core_organs_measured": bool(all_core_measured),
+                "partial_ihc_coverage": partial_coverage,
                 "hpa_vital_n_organs_high": n_organs_high,
                 "hpa_vital_n_organs_high_or_med": n_organs_high_med,
                 "hpa_vital_high_med_organs": ";".join(high_med_organs),
@@ -619,28 +772,7 @@ def summarize_hpa_normal_ihc(normal_ihc_zip: Path, target_genes: set[str] | None
         )
 
     if not records:
-        return pd.DataFrame(
-            columns=[
-                "hpa_vital_ihc_status",
-                "hpa_vital_max_level",
-                "hpa_vital_max_reliability",
-                "hpa_vital_best_reliability_tier",
-                "hpa_vital_max_organ",
-                "hpa_vital_max_tissue",
-                "hpa_vital_reliable_max_level",
-                "hpa_vital_reliable_max_reliability",
-                "hpa_vital_reliable_max_organ",
-                "hpa_vital_n_organs_measured",
-                "hpa_vital_n_organs_high",
-                "hpa_vital_n_organs_high_or_med",
-                "hpa_vital_high_med_organs",
-                "hpa_vital_n_rows_enhanced",
-                "hpa_vital_n_rows_supported",
-                "hpa_vital_n_rows_approved",
-                "hpa_vital_n_rows_uncertain",
-                "hpa_vital_has_gradient_label",
-            ]
-        ).rename_axis("gene_symbol")
+        return pd.DataFrame(columns=list(missing_ihc_defaults().keys())).rename_axis("gene_symbol")
 
     return pd.DataFrame(records).set_index("gene_symbol").sort_index()
 
@@ -657,7 +789,15 @@ def missing_ihc_defaults() -> dict[str, Any]:
         "hpa_vital_reliable_max_level": "missing",
         "hpa_vital_reliable_max_reliability": "unmeasured",
         "hpa_vital_reliable_max_organ": "missing",
+        "hpa_vital_strict_max_level": "missing",
+        "hpa_vital_strict_max_reliability": "unmeasured",
+        "hpa_vital_n_organs_strict_measured": 0,
+        "hpa_vital_n_organs_strict_high": 0,
+        "hpa_vital_strict_all_core_measured": False,
         "hpa_vital_n_organs_measured": 0,
+        "hpa_vital_core_organs_measured": "",
+        "hpa_vital_all_core_organs_measured": False,
+        "partial_ihc_coverage": True,
         "hpa_vital_n_organs_high": 0,
         "hpa_vital_n_organs_high_or_med": 0,
         "hpa_vital_high_med_organs": "",
@@ -669,6 +809,33 @@ def missing_ihc_defaults() -> dict[str, Any]:
     }
 
 
+def _score_ihc_flag(
+    status: str,
+    all_lvl: str,
+    rel_lvl: str,
+    n_organs_high: int,
+    partial_coverage: bool,
+) -> tuple[str, str]:
+    if status != "measured" or all_lvl in {"missing", "unmeasured", ""}:
+        return "unmeasured", "ihc_missing_never_safe"
+    if rel_lvl == "High" or (all_lvl == "High" and int(n_organs_high) >= 2):
+        return "High", ("reliable_ihc_high" if rel_lvl == "High" else "multi_organ_ihc_high")
+    if rel_lvl in {"Medium", "Ascending", "Descending"} or all_lvl in {
+        "High",
+        "Medium",
+        "Ascending",
+        "Descending",
+    }:
+        if rel_lvl in {"Medium", "Ascending", "Descending"}:
+            return "Moderate", f"reliable_ihc_{rel_lvl.lower()}"
+        return "Moderate", f"uncertain_only_ihc_{all_lvl.lower()}"
+    if rel_lvl in {"Low", "Not detected"} and all_lvl in {"Low", "Not detected"}:
+        if partial_coverage:
+            return "Moderate", "ihc_partial_coverage_cap"
+        return "Low", f"reliable_ihc_{rel_lvl.lower().replace(' ', '_')}"
+    return "Moderate", "uncertain_only_ihc_unconfirmed"
+
+
 def classify_therapeutic_window_tier(
     vital_max_tpm: float,
     vital_median_tpm: float,
@@ -676,10 +843,22 @@ def classify_therapeutic_window_tier(
     hpa_vital_max_level: str,
     hpa_vital_reliable_max_level: str,
     hpa_vital_n_organs_high: int,
-) -> dict[str, str]:
+    *,
+    hpa_vital_n_organs_measured: int | None = None,
+    hpa_vital_all_core_organs_measured: bool | None = None,
+    hpa_vital_strict_max_level: str = "missing",
+    hpa_vital_n_organs_strict_measured: int | None = None,
+    hpa_vital_strict_all_core_organs_measured: bool | None = None,
+    hpa_vital_n_organs_strict_high: int = 0,
+) -> dict[str, Any]:
     """Transparent, decomposable therapeutic window classifier.
 
-    Guarantees missing/unmeasured IHC NEVER produces `Favorable`.
+    Guarantees:
+      1. Missing/unmeasured IHC NEVER produces `Favorable`.
+      2. Partial IHC coverage (<6 vital organs or missing any of Heart/Brain/Kidney/Liver/Lung)
+         caps `Favorable` at `Moderate_Caution`.
+      3. Emits `therapeutic_window_tier_strict_ihc` excluding `Approved` from high-confidence IHC
+         (using only `Enhanced`/`Supported`).
     """
     if not np.isfinite(vital_max_tpm):
         rna_flag = "missing"
@@ -701,31 +880,17 @@ def classify_therapeutic_window_tier(
     status = str(hpa_vital_ihc_status or "missing").strip().lower()
     rel_lvl = str(hpa_vital_reliable_max_level or "missing").strip()
     all_lvl = str(hpa_vital_max_level or "missing").strip()
+    strict_lvl = str(hpa_vital_strict_max_level or "missing").strip()
 
-    if status != "measured" or all_lvl in {"missing", "unmeasured", ""}:
-        ihc_flag = "unmeasured"
-        ihc_reason = "ihc_missing_never_safe"
-    elif rel_lvl == "High" or (all_lvl == "High" and int(hpa_vital_n_organs_high) >= 2):
-        ihc_flag = "High"
-        ihc_reason = "reliable_ihc_high" if rel_lvl == "High" else "multi_organ_ihc_high"
-    elif rel_lvl in {"Medium", "Ascending", "Descending"} or all_lvl in {
-        "High",
-        "Medium",
-        "Ascending",
-        "Descending",
-    }:
-        ihc_flag = "Moderate"
-        if rel_lvl in {"Medium", "Ascending", "Descending"}:
-            ihc_reason = f"reliable_ihc_{rel_lvl.lower()}"
-        else:
-            ihc_reason = f"uncertain_only_ihc_{all_lvl.lower()}"
-    elif rel_lvl in {"Low", "Not detected"} and all_lvl in {"Low", "Not detected"}:
-        ihc_flag = "Low"
-        ihc_reason = f"reliable_ihc_{rel_lvl.lower().replace(' ', '_')}"
+    # Partial coverage check (explicitly enforced when coverage args are provided).
+    if hpa_vital_n_organs_measured is not None or hpa_vital_all_core_organs_measured is not None:
+        n_meas = int(hpa_vital_n_organs_measured) if hpa_vital_n_organs_measured is not None else 0
+        core_ok = bool(hpa_vital_all_core_organs_measured) if hpa_vital_all_core_organs_measured is not None else False
+        partial_cov = bool((n_meas < MIN_IHC_ORGANS_FOR_FAVORABLE) or (not core_ok))
     else:
-        # Measured only with Uncertain reliability (Low/Not detected) -> cautious, not Low.
-        ihc_flag = "Moderate"
-        ihc_reason = "uncertain_only_ihc_unconfirmed"
+        partial_cov = False
+
+    ihc_flag, ihc_reason = _score_ihc_flag(status, all_lvl, rel_lvl, int(hpa_vital_n_organs_high), partial_cov)
 
     if rna_flag == "High" or ihc_flag == "High":
         tier = "High_Vital_Organ_Risk"
@@ -734,11 +899,41 @@ def classify_therapeutic_window_tier(
     else:
         tier = "Favorable"
 
+    # Strict tier: only Enhanced/Supported count as high-confidence IHC (Approved excluded).
+    if hpa_vital_n_organs_strict_measured is not None or hpa_vital_strict_all_core_organs_measured is not None:
+        ns_meas = int(hpa_vital_n_organs_strict_measured) if hpa_vital_n_organs_strict_measured is not None else 0
+        score_ok = (
+            bool(hpa_vital_strict_all_core_organs_measured)
+            if hpa_vital_strict_all_core_organs_measured is not None
+            else False
+        )
+        strict_partial = bool((ns_meas < MIN_IHC_ORGANS_FOR_FAVORABLE) or (not score_ok))
+    else:
+        strict_partial = partial_cov
+
+    ihc_flag_strict, ihc_reason_strict = _score_ihc_flag(
+        status,
+        all_lvl,
+        strict_lvl,
+        int(hpa_vital_n_organs_strict_high or hpa_vital_n_organs_high),
+        strict_partial,
+    )
+    if rna_flag == "High" or ihc_flag_strict == "High":
+        tier_strict = "High_Vital_Organ_Risk"
+    elif rna_flag in {"Moderate", "missing"} or ihc_flag_strict in {"Moderate", "unmeasured"}:
+        tier_strict = "Moderate_Caution"
+    else:
+        tier_strict = "Favorable"
+
     return {
         "rna_risk_flag": rna_flag,
         "ihc_risk_flag": ihc_flag,
+        "partial_ihc_coverage": partial_cov if (status == "measured") else True,
         "therapeutic_window_tier": tier,
         "window_tier_reason": f"rna={rna_flag}({rna_reason});ihc={ihc_flag}({ihc_reason})",
+        "ihc_risk_flag_strict": ihc_flag_strict,
+        "therapeutic_window_tier_strict_ihc": tier_strict,
+        "window_tier_strict_reason": f"rna={rna_flag}({rna_reason});strict_ihc={ihc_flag_strict}({ihc_reason_strict})",
     }
 
 
@@ -967,6 +1162,12 @@ def build_part_a_dependencies_table(
             hpa_vital_max_level=str(rec["hpa_vital_max_level"]),
             hpa_vital_reliable_max_level=str(rec["hpa_vital_reliable_max_level"]),
             hpa_vital_n_organs_high=int(rec["hpa_vital_n_organs_high"]),
+            hpa_vital_n_organs_measured=int(rec["hpa_vital_n_organs_measured"]),
+            hpa_vital_all_core_organs_measured=bool(rec["hpa_vital_all_core_organs_measured"]),
+            hpa_vital_strict_max_level=str(rec["hpa_vital_strict_max_level"]),
+            hpa_vital_n_organs_strict_measured=int(rec["hpa_vital_n_organs_strict_measured"]),
+            hpa_vital_strict_all_core_organs_measured=bool(rec["hpa_vital_strict_all_core_measured"]),
+            hpa_vital_n_organs_strict_high=int(rec["hpa_vital_n_organs_strict_high"]),
         )
         rec.update(tier_info)
         rec["biological_caveat"] = _BIOLOGICAL_CAVEAT_FXN if sym == "FXN" else ""
@@ -1030,8 +1231,8 @@ def screen_depmap_surfaceome(
     best_frac = np.where(all_nan_col, np.nan, best_frac)
 
     pan_med = expr_mat.median(axis=0, skipna=True).to_numpy(dtype=np.float64)
-    log2fc_vmax = best_med - gtex_vmax_log2
-    log2fc_vmed = best_med - gtex_vmed_log2
+    log2_diff_vmax = best_med - gtex_vmax_log2
+    log2_diff_vmed = best_med - gtex_vmed_log2
 
     rows: dict[str, Any] = {
         "gene_symbol": screen_genes,
@@ -1040,8 +1241,8 @@ def screen_depmap_surfaceome(
         "depmap_best_subtype": best_sub,
         "depmap_best_subtype_median_log2tpm": best_med,
         "depmap_best_subtype_frac_tpm_ge_10": best_frac,
-        "depmap_best_subtype_log2fc_vs_vital_max": log2fc_vmax,
-        "depmap_best_subtype_log2fc_vs_vital_median": log2fc_vmed,
+        "depmap_best_subtype_log2_tpm_p1_diff_vs_vital_max": log2_diff_vmax,
+        "depmap_best_subtype_log2_tpm_p1_diff_vs_vital_median": log2_diff_vmed,
         "vital_max_tpm": gtex_vmax.to_numpy(dtype=np.float64),
         "vital_median_tpm": gtex_vmed.to_numpy(dtype=np.float64),
         "vital_max_organ": gtex_summary["vital_max_organ"].reindex(screen_genes).fillna("missing").tolist(),
@@ -1054,13 +1255,17 @@ def screen_depmap_surfaceome(
 
     df = pd.DataFrame(rows).set_index("gene_symbol")
 
-    # Join surfaceome annotation tier.
+    # Join surfaceome annotation tier & antigen modality columns.
     surf_cols = [
         "surface_evidence_tier",
+        "antigen_modality_class",
+        "extracellular_access_verified",
         "in_strict_hpa_surfaceome",
         "is_validated_plasma_membrane",
-        "is_plasma_membrane_main",
-        "is_plasma_membrane_additional",
+        "is_main_plasma_membrane",
+        "is_additional_plasma_membrane",
+        "is_plasma_membrane_any",
+        "hpa_pm_reliability",
         "subcellular_reliability",
         "is_predicted_membrane",
         "is_cd_marker",
@@ -1068,14 +1273,19 @@ def screen_depmap_surfaceome(
         "protein_class",
     ]
     df = df.join(hpa_surf[surf_cols], how="left")
-    df["surface_evidence_tier"] = df["surface_evidence_tier"].fillna("non_surface")
+    df["surface_evidence_tier"] = df["surface_evidence_tier"].astype("object").fillna("non_surface").astype(str)
+    df["antigen_modality_class"] = (
+        df["antigen_modality_class"].astype("object").fillna("noncanonical_or_intracellular").astype(str)
+    )
+    df["extracellular_access_verified"] = False
+    df["hpa_pm_reliability"] = df["hpa_pm_reliability"].astype("object").fillna("missing").astype(str)
     mask_ctrl_non = (~df["in_strict_hpa_surfaceome"].fillna(False)) & df["is_clinical_positive_control"]
     df.loc[mask_ctrl_non, "surface_evidence_tier"] = "clinical_control_not_hpa_membrane"
 
     # Transparent screening score favoring:
-    #   high pure-tumor subtype expression + strong matched log2FC over vital max + validated PM bonus.
+    #   high pure-tumor subtype expression + strong matched log2(TPM+1) diff over vital max + validated PM bonus.
     expr_clip = np.clip(df["depmap_best_subtype_median_log2tpm"].fillna(0.0), 0.0, 10.0)
-    fc_clip = np.clip(df["depmap_best_subtype_log2fc_vs_vital_max"].fillna(-5.0), -5.0, 8.0)
+    fc_clip = np.clip(df["depmap_best_subtype_log2_tpm_p1_diff_vs_vital_max"].fillna(-5.0), -5.0, 8.0)
     pm_bonus = np.where(df["surface_evidence_tier"] == "validated_plasma_membrane", 0.75, 0.0)
     cd_bonus = np.where(df["is_cd_marker"].fillna(False), 0.25, 0.0)
     low_vital_bonus = np.where(df["vital_max_tpm"].fillna(np.inf) < 5.0, 1.0, 0.0)
@@ -1116,7 +1326,7 @@ def select_surfaceome_cbioportal_panel(
         screen_df["in_strict_hpa_surfaceome"].fillna(False)
         & (screen_df["depmap_best_subtype_median_log2tpm"] >= np.log2(10.0 + 1.0))
         & (screen_df["vital_max_tpm"] < 10.0)
-        & (screen_df["depmap_best_subtype_log2fc_vs_vital_max"] >= 1.0)
+        & (screen_df["depmap_best_subtype_log2_tpm_p1_diff_vs_vital_max"] >= 1.0)
     ].copy()
 
     # Reserve balanced coverage across all 8 sarcoma subtypes (top 10 validated/top per subtype).
@@ -1290,24 +1500,35 @@ def _compute_mean_z_signature(expr_log2: pd.DataFrame, genes: Sequence[str], *, 
 
 
 def classify_compartment(
-    depmap_best_median_log2tpm: float,
+    depmap_matched_median_log2tpm: float,
     rho_caf: float,
     rho_immune: float,
     *,
     patient_measured: bool = True,
 ) -> str:
-    """Classify a surface target as tumor_intrinsic, caf_stroma_enriched, immune_microenv_enriched, or mixed.
+    """Classify a surface target as putative_tumor_intrinsic, caf_stroma_enriched,
+    immune_microenv_enriched, mixed, indeterminate, or not_in_patient_panel.
 
-    Uses leave-one-out patient tumor Spearman correlations against `stromal_caf_ecm` and
-    `immune_composite` together with pure tumor-cell DepMap expression.
+    Strict missing-correlation policy:
+      - If not measured in any patient cohort -> `not_in_patient_panel`.
+      - If either `rho_caf` or `rho_immune` is non-finite/missing -> `indeterminate`
+        (ZERO `-9.0` sentinel fill bias!).
     """
-    if not patient_measured or (not np.isfinite(rho_caf) and not np.isfinite(rho_immune)):
+    if not patient_measured:
         return "not_in_patient_panel"
+    if not (np.isfinite(rho_caf) and np.isfinite(rho_immune)):
+        return "indeterminate"
 
-    r_caf = float(rho_caf) if np.isfinite(rho_caf) else -9.0
-    r_imm = float(rho_immune) if np.isfinite(rho_immune) else -9.0
-    pure_high = np.isfinite(depmap_best_median_log2tpm) and depmap_best_median_log2tpm >= PURE_TUMOR_EXPR_LOG2P1_THR
-    pure_low = (not np.isfinite(depmap_best_median_log2tpm)) or depmap_best_median_log2tpm < PURE_TUMOR_LOW_LOG2P1_THR
+    r_caf = float(rho_caf)
+    r_imm = float(rho_immune)
+    pure_high = (
+        np.isfinite(depmap_matched_median_log2tpm)
+        and depmap_matched_median_log2tpm >= PURE_TUMOR_EXPR_LOG2P1_THR
+    )
+    pure_low = (
+        (not np.isfinite(depmap_matched_median_log2tpm))
+        or depmap_matched_median_log2tpm < PURE_TUMOR_LOW_LOG2P1_THR
+    )
 
     if (
         r_caf >= COMPARTMENT_CAF_RHO_THR
@@ -1328,9 +1549,27 @@ def classify_compartment(
         and r_caf < COMPARTMENT_TUMOR_INTRINSIC_MAX_RHO
         and r_imm < COMPARTMENT_TUMOR_INTRINSIC_MAX_RHO
     ):
-        return "tumor_intrinsic"
+        return "putative_tumor_intrinsic"
 
     return "mixed"
+
+
+def evaluate_adc_cart_eligibility(
+    antigen_modality_class: str,
+    therapeutic_window_tier: str,
+) -> dict[str, bool]:
+    """Separate computational eligibility flags for ADC vs CAR-T.
+
+    - `adc_eligible`: requires `canonical_surface_antigen` AND `therapeutic_window_tier != 'High_Vital_Organ_Risk'`.
+    - `cart_eligible`: requires stricter `canonical_surface_antigen` AND `therapeutic_window_tier == 'Favorable'`.
+    Both remain computational candidates only (`extracellular_access_verified=False`).
+    """
+    is_canon = str(antigen_modality_class) == "canonical_surface_antigen"
+    tier = str(therapeutic_window_tier)
+    return {
+        "adc_eligible": bool(is_canon and tier in {"Favorable", "Moderate_Caution"}),
+        "cart_eligible": bool(is_canon and tier == "Favorable"),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1414,6 +1653,12 @@ def build_part_b_surfaceome_table(
             hpa_vital_max_level=str(rec["hpa_vital_max_level"]),
             hpa_vital_reliable_max_level=str(rec["hpa_vital_reliable_max_level"]),
             hpa_vital_n_organs_high=int(rec["hpa_vital_n_organs_high"]),
+            hpa_vital_n_organs_measured=int(rec["hpa_vital_n_organs_measured"]),
+            hpa_vital_all_core_organs_measured=bool(rec["hpa_vital_all_core_organs_measured"]),
+            hpa_vital_strict_max_level=str(rec["hpa_vital_strict_max_level"]),
+            hpa_vital_n_organs_strict_measured=int(rec["hpa_vital_n_organs_strict_measured"]),
+            hpa_vital_strict_all_core_organs_measured=bool(rec["hpa_vital_strict_all_core_measured"]),
+            hpa_vital_n_organs_strict_high=int(rec["hpa_vital_n_organs_strict_high"]),
         )
         rec.update(tier_info)
 
@@ -1505,8 +1750,12 @@ def build_part_b_surfaceome_table(
             rec["target_os_median_log2tpm"] = os_med
             rec["target_os_q75_log2tpm"] = os_q75
             rec["target_os_pct_tpm_ge_10"] = os_pct10
-            rec["target_os_log2fc_vs_vital_max"] = os_med - vmax_l2 if np.isfinite(os_med) and np.isfinite(vmax_l2) else np.nan
-            rec["target_os_log2fc_vs_vital_median"] = os_med - vmed_l2 if np.isfinite(os_med) and np.isfinite(vmed_l2) else np.nan
+            rec["target_os_log2_tpm_p1_diff_vs_vital_max"] = (
+                os_med - vmax_l2 if np.isfinite(os_med) and np.isfinite(vmax_l2) else np.nan
+            )
+            rec["target_os_log2_tpm_p1_diff_vs_vital_median"] = (
+                os_med - vmed_l2 if np.isfinite(os_med) and np.isfinite(vmed_l2) else np.nan
+            )
 
             os_caf_sig = (
                 _compute_mean_z_signature(target_os_expr, SURFACEOME_TME_SIGNATURES["stromal_caf_ecm"], exclude_gene=sym)
@@ -1529,50 +1778,116 @@ def build_part_b_surfaceome_table(
             rec["target_os_median_log2tpm"] = np.nan
             rec["target_os_q75_log2tpm"] = np.nan
             rec["target_os_pct_tpm_ge_10"] = np.nan
-            rec["target_os_log2fc_vs_vital_max"] = np.nan
-            rec["target_os_log2fc_vs_vital_median"] = np.nan
+            rec["target_os_log2_tpm_p1_diff_vs_vital_max"] = np.nan
+            rec["target_os_log2_tpm_p1_diff_vs_vital_median"] = np.nan
             rec["target_os_rho_caf"] = np.nan
             rec["target_os_p_caf"] = np.nan
             rec["target_os_rho_immune"] = np.nan
             rec["target_os_p_immune"] = np.nan
 
-        # Primary TME correlation uses TCGA-SARC (larger multi-subtype n=251 cohort), falling back to TARGET-OS.
-        prim_caf = rec["tcga_sarc_rho_caf"] if np.isfinite(rec["tcga_sarc_rho_caf"]) else rec["target_os_rho_caf"]
-        prim_imm = rec["tcga_sarc_rho_immune"] if np.isfinite(rec["tcga_sarc_rho_immune"]) else rec["target_os_rho_immune"]
-        rec["compartment_source"] = (
-            "TCGA-SARC"
-            if (np.isfinite(rec["tcga_sarc_rho_caf"]) or np.isfinite(rec["tcga_sarc_rho_immune"]))
-            else ("TARGET-OS" if (np.isfinite(rec["target_os_rho_caf"]) or np.isfinite(rec["target_os_rho_immune"])) else "none")
+        # ---- Matched-subtype DepMap comparison & separate TCGA / TARGET-OS compartment classes ----
+        tcga_best_st = str(rec["tcga_sarc_best_subtype"])
+        if in_tcga and tcga_best_st in TCGA_TO_DEPMAP_SUBTYPE:
+            mapped = TCGA_TO_DEPMAP_SUBTYPE[tcga_best_st]
+            rec["tcga_matched_depmap_subtype"] = mapped
+            if mapped == "pan_sarcoma_proxy_for_MFS":
+                tcga_dm_med = (
+                    float(rec["depmap_pan_sarcoma_median_log2tpm"])
+                    if pd.notna(rec["depmap_pan_sarcoma_median_log2tpm"])
+                    else np.nan
+                )
+            else:
+                col_k = f"depmap_median_log2tpm_{mapped.lower()}"
+                tcga_dm_med = float(rec[col_k]) if (col_k in rec and pd.notna(rec[col_k])) else np.nan
+        else:
+            rec["tcga_matched_depmap_subtype"] = "none"
+            tcga_dm_med = np.nan
+        rec["tcga_matched_depmap_median_log2tpm"] = tcga_dm_med
+
+        rec["tcga_compartment_class"] = classify_compartment(
+            depmap_matched_median_log2tpm=tcga_dm_med,
+            rho_caf=float(rec["tcga_sarc_rho_caf"]) if pd.notna(rec["tcga_sarc_rho_caf"]) else np.nan,
+            rho_immune=float(rec["tcga_sarc_rho_immune"]) if pd.notna(rec["tcga_sarc_rho_immune"]) else np.nan,
+            patient_measured=bool(in_tcga),
         )
-        rec["compartment_class"] = classify_compartment(
-            depmap_best_median_log2tpm=float(rec["depmap_best_subtype_median_log2tpm"])
-            if pd.notna(rec["depmap_best_subtype_median_log2tpm"])
-            else np.nan,
-            rho_caf=float(prim_caf) if pd.notna(prim_caf) else np.nan,
-            rho_immune=float(prim_imm) if pd.notna(prim_imm) else np.nan,
-            patient_measured=bool(in_tcga or in_os),
+
+        os_dm_med = (
+            float(rec["depmap_median_log2tpm_os"])
+            if ("depmap_median_log2tpm_os" in rec and pd.notna(rec["depmap_median_log2tpm_os"]))
+            else np.nan
         )
-        rec["patient_validated"] = bool(in_tcga or in_os)
+        rec["target_os_compartment_class"] = classify_compartment(
+            depmap_matched_median_log2tpm=os_dm_med,
+            rho_caf=float(rec["target_os_rho_caf"]) if pd.notna(rec["target_os_rho_caf"]) else np.nan,
+            rho_immune=float(rec["target_os_rho_immune"]) if pd.notna(rec["target_os_rho_immune"]) else np.nan,
+            patient_measured=bool(in_os),
+        )
+
+        # Primary compartment uses TCGA-SARC when measured (n=251 multi-subtype), else TARGET-OS.
+        if in_tcga:
+            rec["compartment_source"] = "TCGA-SARC"
+            rec["compartment_class"] = rec["tcga_compartment_class"]
+        elif in_os:
+            rec["compartment_source"] = "TARGET-OS"
+            rec["compartment_class"] = rec["target_os_compartment_class"]
+        else:
+            rec["compartment_source"] = "none"
+            rec["compartment_class"] = "not_in_patient_panel"
+
+        # Strict panel-presence flag (NOT validation claim) + quantitative matched-subtype expression check.
+        rec["patient_measured"] = bool(in_tcga or in_os)
+        tcga_gt_med = bool(
+            in_tcga
+            and pd.notna(rec["tcga_sarc_best_subtype_median_log2rsem"])
+            and pd.notna(rec["tcga_sarc_cohort_median_log2rsem"])
+            and float(rec["tcga_sarc_best_subtype_median_log2rsem"]) > float(rec["tcga_sarc_cohort_median_log2rsem"])
+        )
+        tcga_gt_q75 = bool(
+            in_tcga
+            and pd.notna(rec["tcga_sarc_best_subtype_median_log2rsem"])
+            and pd.notna(rec["tcga_sarc_cohort_q75_log2rsem"])
+            and float(rec["tcga_sarc_best_subtype_median_log2rsem"]) > float(rec["tcga_sarc_cohort_q75_log2rsem"])
+        )
+        os_expr_ge5 = bool(
+            in_os
+            and pd.notna(rec["target_os_median_log2tpm"])
+            and float(rec["target_os_median_log2tpm"]) >= PURE_TUMOR_EXPR_LOG2P1_THR
+        )
+        rec["tcga_matched_subtype_gt_cohort_median"] = tcga_gt_med
+        rec["tcga_matched_subtype_gt_cohort_q75"] = tcga_gt_q75
+        rec["patient_expressed_in_matched_subtype"] = bool(tcga_gt_med or os_expr_ge5)
+
+        # Separate ADC vs CAR-T computational eligibility & literature epitope notes.
+        elig = evaluate_adc_cart_eligibility(
+            antigen_modality_class=str(rec.get("antigen_modality_class", "noncanonical_or_intracellular")),
+            therapeutic_window_tier=str(rec["therapeutic_window_tier"]),
+        )
+        rec.update(elig)
+        rec["extracellular_access_verified"] = False
+        rec["special_literature_epitope_note"] = SPECIAL_LITERATURE_EPITOPE_NOTES.get(sym, "")
+
         rec["platform_note"] = (
             "TCGA-SARC=within-cohort log2(RSEM+1) enrichment only; "
-            "TARGET-OS & DepMap=matched log2(TPM+1) vs GTEx v10 TPM"
+            "TARGET-OS & DepMap=matched pseudocount log2_tpm_p1_diff vs GTEx v10 TPM "
+            "(NOT formal DE fold change)"
         )
         enriched_rows.append(rec)
 
     out_df = pd.DataFrame(enriched_rows)
     tier_order = {"Favorable": 0, "Moderate_Caution": 1, "High_Vital_Organ_Risk": 2}
     comp_order = {
-        "tumor_intrinsic": 0,
+        "putative_tumor_intrinsic": 0,
         "caf_stroma_enriched": 1,
         "mixed": 2,
         "immune_microenv_enriched": 3,
-        "not_in_patient_panel": 4,
+        "indeterminate": 4,
+        "not_in_patient_panel": 5,
     }
     out_df["_t"] = out_df["therapeutic_window_tier"].map(tier_order).fillna(3)
-    out_df["_c"] = out_df["compartment_class"].map(comp_order).fillna(5)
+    out_df["_c"] = out_df["compartment_class"].map(comp_order).fillna(6)
     out_df = out_df.sort_values(
-        ["patient_validated", "_c", "_t", "depmap_surface_screen_score"],
-        ascending=[False, True, True, False],
+        ["patient_measured", "adc_eligible", "_c", "_t", "depmap_surface_screen_score"],
+        ascending=[False, False, True, True, False],
         na_position="last",
     ).drop(columns=["_t", "_c"]).reset_index(drop=True)
     return _sanitize_finite_df(out_df)
@@ -1599,10 +1914,11 @@ def render_summary_figure(
         "High_Vital_Organ_Risk": "#c0392b",
     }
     comp_colors = {
-        "tumor_intrinsic": "#2166ac",
+        "putative_tumor_intrinsic": "#2166ac",
         "caf_stroma_enriched": "#d6604d",
         "immune_microenv_enriched": "#762a83",
         "mixed": "#878787",
+        "indeterminate": "#bdbdbd",
     }
 
     # --- Panel A: Key Sarcoma Dependencies Vital-Organ RNA (Heatmap across 9 vital organ groups) ---
@@ -1657,10 +1973,10 @@ def render_summary_figure(
 
     # --- Panel B: ADC/CAR-T Surfaceome Window Scatter (DepMap Tumor vs GTEx v10 Vital Max) ---
     ax_b = fig.add_subplot(gs[0, 1])
-    b_plot = part_b[part_b["patient_validated"]].copy()
+    b_plot = part_b[part_b["patient_measured"]].copy()
     x_val = np.log2(np.clip(b_plot["vital_max_tpm"].to_numpy(dtype=np.float64), 0.0, None) + 1.0)
     y_val = b_plot["depmap_best_subtype_median_log2tpm"].to_numpy(dtype=np.float64)
-    for c_cls in ("mixed", "immune_microenv_enriched", "caf_stroma_enriched", "tumor_intrinsic"):
+    for c_cls in ("indeterminate", "mixed", "immune_microenv_enriched", "caf_stroma_enriched", "putative_tumor_intrinsic"):
         m = (b_plot["compartment_class"] == c_cls).to_numpy()
         if not np.any(m):
             continue
@@ -1743,7 +2059,7 @@ def render_summary_figure(
     c_plot = part_b[part_b["tcga_sarc_measured"]].copy()
     rx = c_plot["tcga_sarc_rho_caf"].to_numpy(dtype=np.float64)
     ry = c_plot["tcga_sarc_rho_immune"].to_numpy(dtype=np.float64)
-    for c_cls in ("mixed", "immune_microenv_enriched", "caf_stroma_enriched", "tumor_intrinsic"):
+    for c_cls in ("indeterminate", "mixed", "immune_microenv_enriched", "caf_stroma_enriched", "putative_tumor_intrinsic"):
         m = (c_plot["compartment_class"] == c_cls).to_numpy()
         if not np.any(m):
             continue
@@ -1773,7 +2089,7 @@ def render_summary_figure(
     ax_c.set_ylim(-0.65, 1.00)
     ax_c.set_xlabel("TCGA-SARC Spearman rho vs `stromal_caf_ecm`", fontsize=9.0)
     ax_c.set_ylabel("TCGA-SARC Spearman rho vs `immune_composite`", fontsize=9.0)
-    ax_c.set_title("C. Tumor-Intrinsic vs TME Compartment\n(TCGA-SARC n=251, Leave-One-Out)", fontsize=10.5, fontweight="bold", pad=10)
+    ax_c.set_title("C. Putative Tumor-Intrinsic vs TME\n(TCGA-SARC n=251, Leave-One-Out)", fontsize=10.5, fontweight="bold", pad=10)
     ax_c.grid(True, alpha=0.22)
     ax_c.legend(loc="lower left", fontsize=7.0, frameon=True, framealpha=0.9)
 
@@ -1969,22 +2285,28 @@ def run_analyze_therapeutic_window(
             "therapeutic_window_tier": str(gr["therapeutic_window_tier"]),
         }
 
-    # Top validated tumor-intrinsic & CAF-stroma targets.
+    # Top putative tumor-intrinsic (canonical vs all) & CAF-stroma targets.
     top_ti = (
-        part_b_df[part_b_df["patient_validated"] & (part_b_df["compartment_class"] == "tumor_intrinsic")]
+        part_b_df[part_b_df["patient_measured"] & (part_b_df["compartment_class"] == "putative_tumor_intrinsic")]
         .sort_values(
-            ["therapeutic_window_tier", "depmap_best_subtype_log2fc_vs_vital_max"],
-            ascending=[True, False],
+            ["adc_eligible", "therapeutic_window_tier", "depmap_best_subtype_log2_tpm_p1_diff_vs_vital_max"],
+            ascending=[False, True, False],
         )
-        .head(10)[
+        .head(12)[
             [
                 "gene_symbol",
                 "depmap_best_subtype",
                 "depmap_best_subtype_median_log2tpm",
                 "vital_max_tpm",
-                "depmap_best_subtype_log2fc_vs_vital_max",
+                "depmap_best_subtype_log2_tpm_p1_diff_vs_vital_max",
                 "therapeutic_window_tier",
+                "therapeutic_window_tier_strict_ihc",
                 "surface_evidence_tier",
+                "antigen_modality_class",
+                "adc_eligible",
+                "cart_eligible",
+                "extracellular_access_verified",
+                "patient_expressed_in_matched_subtype",
                 "tcga_sarc_rho_caf",
                 "tcga_sarc_rho_immune",
                 "is_clinical_positive_control",
@@ -1993,7 +2315,7 @@ def run_analyze_therapeutic_window(
         .to_dict(orient="records")
     )
     top_caf = (
-        part_b_df[part_b_df["patient_validated"] & (part_b_df["compartment_class"] == "caf_stroma_enriched")]
+        part_b_df[part_b_df["patient_measured"] & (part_b_df["compartment_class"] == "caf_stroma_enriched")]
         .sort_values("tcga_sarc_rho_caf", ascending=False)
         .head(10)[
             [
@@ -2001,7 +2323,11 @@ def run_analyze_therapeutic_window(
                 "depmap_best_subtype",
                 "vital_max_tpm",
                 "therapeutic_window_tier",
+                "therapeutic_window_tier_strict_ihc",
                 "surface_evidence_tier",
+                "antigen_modality_class",
+                "adc_eligible",
+                "cart_eligible",
                 "tcga_sarc_rho_caf",
                 "tcga_sarc_rho_immune",
                 "is_clinical_positive_control",
@@ -2046,8 +2372,18 @@ def run_analyze_therapeutic_window(
             "surfaceome_counts": {
                 "validated_plasma_membrane": int((hpa_surf["surface_evidence_tier"] == "validated_plasma_membrane").sum()),
                 "predicted_membrane_only": int((hpa_surf["surface_evidence_tier"] == "predicted_membrane_only").sum()),
+                "uncertain_pm_only": int((hpa_surf["surface_evidence_tier"] == "uncertain_pm_only").sum()),
                 "total_strict_surfaceome": int(hpa_surf["in_strict_hpa_surfaceome"].sum()),
             },
+            "antigen_modality_counts_all_hpa": {
+                str(k): int(v) for k, v in hpa_surf["antigen_modality_class"].value_counts().items()
+            },
+            "pm_reliability_policy": (
+                "HPA 'Uncertain' plasma membrane localization is STRICTLY excluded from "
+                "`validated_plasma_membrane` (only Enhanced/Supported/Approved qualify)."
+            ),
+            "required_core_ihc_organs": sorted(REQUIRED_CORE_IHC_ORGANS),
+            "min_ihc_organs_for_favorable": MIN_IHC_ORGANS_FOR_FAVORABLE,
             "vital_organ_ihc_map": dict(HPA_VITAL_ORGAN_MAP),
             "ihc_mapping_notes": (
                 "HPA normal IHC uses Bone marrow as hematologic proxy for Whole Blood; "
@@ -2068,20 +2404,44 @@ def run_analyze_therapeutic_window(
             "window_tier_counts": {
                 str(k): int(v) for k, v in part_a_df["therapeutic_window_tier"].value_counts().items()
             },
+            "window_tier_strict_ihc_counts": {
+                str(k): int(v) for k, v in part_a_df["therapeutic_window_tier_strict_ihc"].value_counts().items()
+            },
             "n_ihc_missing": int((part_a_df["hpa_vital_ihc_status"] != "measured").sum()),
+            "n_partial_ihc_coverage": int(part_a_df["partial_ihc_coverage"].sum()),
             "gpx4_vital_organ_risk": gpx4_summary,
             "biological_caveats": [_BIOLOGICAL_CAVEAT_FXN],
         },
         "part_b_summary": {
             "n_genome_wide_surfaceome_screened": int(len(screen_df)),
             "n_reported_candidates": int(len(part_b_df)),
-            "n_patient_validated": int(part_b_df["patient_validated"].sum()),
+            "n_patient_measured": int(part_b_df["patient_measured"].sum()),
+            "n_patient_expressed_in_matched_subtype": int(part_b_df["patient_expressed_in_matched_subtype"].sum()),
             "compartment_counts": {
                 str(k): int(v) for k, v in part_b_df["compartment_class"].value_counts().items()
             },
+            "tcga_compartment_counts": {
+                str(k): int(v) for k, v in part_b_df["tcga_compartment_class"].value_counts().items()
+            },
+            "target_os_compartment_counts": {
+                str(k): int(v) for k, v in part_b_df["target_os_compartment_class"].value_counts().items()
+            },
+            "antigen_modality_counts": {
+                str(k): int(v) for k, v in part_b_df["antigen_modality_class"].value_counts().items()
+            },
+            "n_adc_eligible": int(part_b_df["adc_eligible"].sum()),
+            "n_cart_eligible": int(part_b_df["cart_eligible"].sum()),
+            "n_extracellular_access_verified": int(part_b_df["extracellular_access_verified"].sum()),
             "window_tier_counts": {
                 str(k): int(v) for k, v in part_b_df["therapeutic_window_tier"].value_counts().items()
             },
+            "window_tier_strict_ihc_counts": {
+                str(k): int(v) for k, v in part_b_df["therapeutic_window_tier_strict_ihc"].value_counts().items()
+            },
+            "expression_ratio_note": (
+                "`log2_tpm_p1_diff` columns represent matched pseudocount expression ratios "
+                "`log2(TPM_tumor + 1) - log2(TPM_normal + 1)`, NOT formal differential-expression fold changes."
+            ),
             "positive_controls": {
                 "n_total": int(len(CLINICAL_POSITIVE_CONTROLS)),
                 "n_tracked_in_output": int(len(pos_df)),
@@ -2089,9 +2449,12 @@ def run_analyze_therapeutic_window(
                 "strict_hpa_recovery_rate": float(strict_pos_recovered / len(CLINICAL_POSITIVE_CONTROLS)),
                 "n_validated_plasma_membrane": val_pm_pos,
                 "n_predicted_membrane_only": pred_only_pos,
+                "n_canonical_surface_antigen": int((pos_df["antigen_modality_class"] == "canonical_surface_antigen").sum()),
+                "n_adc_eligible": int(pos_df["adc_eligible"].sum()),
+                "n_cart_eligible": int(pos_df["cart_eligible"].sum()),
                 "not_in_strict_hpa_surfaceome": not_hpa_pos,
             },
-            "top_tumor_intrinsic_candidates": top_ti,
+            "top_putative_tumor_intrinsic_candidates": top_ti,
             "top_caf_stroma_candidates": top_caf,
             "biological_caveats": [
                 (
@@ -2099,13 +2462,15 @@ def run_analyze_therapeutic_window(
                     "lineages, even pure DepMap sarcoma cell lines retain endogenous expression of CAF-associated "
                     "markers (FAP, LRRC15, CD248, PDGFRB, ADAM12). Leave-one-out rho_caf >= 0.50 in TCGA-SARC "
                     "separates stroma/ECM-coexpressed targets (e.g., CD276 rho_caf=0.64 in adult soft-tissue "
-                    "TCGA-SARC vs tumor-intrinsic rho_caf=0.02 in pediatric TARGET-OS)."
+                    "TCGA-SARC vs putative_tumor_intrinsic rho_caf=0.02 in pediatric TARGET-OS)."
                 ),
                 (
-                    "Subcellular topology caveat: HPA subcellular immunofluorescence annotates some canonical "
-                    "intracellular/nuclear-associated proteins (e.g., PRAME, CEP55, HMMR, SOX11) with "
-                    "'Plasma membrane'. Candidate ADC/CAR-T prioritization always requires independent "
-                    "extracellular-domain topology verification."
+                    "Subcellular topology & modality caveat: HPA subcellular immunofluorescence annotates some "
+                    "intracellular/nuclear/cytoskeletal proteins (e.g., CEP55 [Uncertain], SOX11 [Uncertain], "
+                    "RAPSN, HMMR, PRAME) with 'Plasma membrane' or 'CD markers'. These are classified "
+                    "`noncanonical_or_intracellular` with `adc_eligible=False`, `cart_eligible=False`, and "
+                    "`extracellular_access_verified=False`. Note: PRAME retains an explicit literature epitope "
+                    "caveat (PubMed 29029482; peptide-HLA / extracellular epitope report)."
                 ),
             ],
         },

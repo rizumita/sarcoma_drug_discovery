@@ -2976,8 +2976,13 @@ def _build_therapeutic_window_report_section(
     gpx4_info = part_a.get("gpx4_vital_organ_risk", {})
     surf_counts = hpa_info.get("surfaceome_counts", {})
     comp_counts = part_b.get("compartment_counts", {})
+    tcga_comp_counts = part_b.get("tcga_compartment_counts", {})
+    os_comp_counts = part_b.get("target_os_compartment_counts", {})
+    mod_counts = part_b.get("antigen_modality_counts", {})
     dep_tiers = part_a.get("window_tier_counts", {})
+    dep_tiers_strict = part_a.get("window_tier_strict_ihc_counts", {})
     surf_tiers = part_b.get("window_tier_counts", {})
+    surf_tiers_strict = part_b.get("window_tier_strict_ihc_counts", {})
 
     def _fmt_counts(counts: dict[str, Any]) -> str:
         if not counts:
@@ -2991,7 +2996,13 @@ def _build_therapeutic_window_report_section(
         "> **位置づけ（Research Use Only）**: 本解析は公開正常組織参照データ（GTEx v10 バルク/細胞種別中央値 TPM・HPA 正常組織 IHC・HPA 細胞内局在）と腫瘍発現の探索的比較です。臨床安全性や臓器毒性の不在を証明するものではありません（図表: `therapeutic_window_summary.png`）。",
         "",
         f"- **GTEx v10**: `{gtex_info.get('n_genes', 0):,}` 遺伝子 × `{gtex_info.get('n_tissues_total', 0)}` 組織/細胞種（重要臓器 9 系統・23 バルク組織＋`Liver_Hepatocyte`/`Pancreas_Islets` 等の細胞種別参照；培養細胞株 2 列除外）",
-        f"- **HPA 厳格表面プロテオーム**: `{surf_counts.get('total_strict_surfaceome', 0):,}` 遺伝子（`validated_plasma_membrane={surf_counts.get('validated_plasma_membrane', 0):,}`, `predicted_membrane_only={surf_counts.get('predicted_membrane_only', 0):,}`）",
+        (
+            f"- **HPA 厳格表面プロテオーム**: `{surf_counts.get('total_strict_surfaceome', 0):,}` 遺伝子"
+            f"（`validated_plasma_membrane={surf_counts.get('validated_plasma_membrane', 0):,}`、"
+            f"`predicted_membrane_only={surf_counts.get('predicted_membrane_only', 0):,}`、"
+            f"厳格除外 `uncertain_pm_only={surf_counts.get('uncertain_pm_only', 0):,}`）"
+        ),
+        f"- **HPA 局在信頼度ポリシー**: {hpa_info.get('pm_reliability_policy', 'HPA `Uncertain` は `validated_plasma_membrane` から厳格に除外（`Enhanced`/`Supported`/`Approved` のみ採用）。')}",
         f"- **DepMap QC**: 8 サブタイプ重複除去後 **`n={qc_info.get('n_unique_sarcoma_models_dedup', 0)}`** 株（`ACH-001275` 骨肉腫除外=`{qc_info.get('ach_001275_excluded_from_os', False)}`）",
         (
             f"- **患者コホート**: TCGA-SARC `n={pc_info.get('tcga_sarc', {}).get('n_patients', 0)}`（Desmoid 除外 `{pc_info.get('tcga_sarc', {}).get('n_excluded_non_sarcoma_desmoid', 0)}` 例、"
@@ -3004,9 +3015,14 @@ def _build_therapeutic_window_report_section(
         (
             f"- 評価標的数: **`{part_a.get('n_dependencies_evaluated', 0)}`** 遺伝子"
             f"（キュレーション主要標的 `{part_a.get('n_curated_key_dependencies', 0)}` ＋サブタイプ上位非共通必須ヒット）、"
-            f"区分内訳: {_fmt_counts(dep_tiers)}、**IHC 未測定: `{part_a.get('n_ihc_missing', 0)}` 遺伝子**"
+            f"標準ティア: {_fmt_counts(dep_tiers)} / 厳格 IHC ティア（`therapeutic_window_tier_strict_ihc`、`Enhanced`/`Supported` のみ）: {_fmt_counts(dep_tiers_strict)}"
         ),
-        f"- **IHC 未測定の扱い（厳守）**: HPA 正常組織 IHC が未測定（`missing` / `unmeasured`）の遺伝子は、**決して安全（`Not detected` / `Favorable`）とはみなしません**（最低でも `Moderate_Caution`）。また末梢神経（`Nerve_Tibial`）は HPA IHC 非収載、`Whole Blood` は骨髄（`Bone_marrow_proxy`）で代替しています。",
+        (
+            f"- **IHC 未測定・部分カバレッジ（`partial_ihc_coverage`）の扱い（厳守）**: "
+            f"**IHC 未測定: `{part_a.get('n_ihc_missing', 0)}` 遺伝子** / **`partial_ihc_coverage=True`: `{part_a.get('n_partial_ihc_coverage', 0)}` 遺伝子**。"
+            f"HPA 正常組織 IHC が未測定（`missing` / `unmeasured`）または部分測定（`< {hpa_info.get('min_ihc_organs_for_favorable', 6)}` 重要臓器、または主要 5 臓器 `Brain`/`Heart`/`Kidney`/`Liver`/`Lung` 欠損）の遺伝子は、"
+            "**決して安全（`Not detected` / `Favorable`）とはみなしません**（最低でも `Moderate_Caution`）。また末梢神経（`Nerve_Tibial`）は HPA IHC 非収載、`Whole Blood` は骨髄（`Bone_marrow_proxy`）で代替しています。"
+        ),
     ]
 
     if gpx4_info:
@@ -3038,9 +3054,9 @@ def _build_therapeutic_window_report_section(
                     _fmt_float(r.get("gtex_pancreas_islets_tpm"), digits=2),
                     _md_escape(r.get("hpa_vital_max_level", "")),
                     _md_escape(r.get("hpa_vital_max_reliability", "")),
-                    _md_escape(r.get("rna_risk_flag", "")),
-                    _md_escape(r.get("ihc_risk_flag", "")),
+                    "⚠" if bool(r.get("partial_ihc_coverage", False)) else "－",
                     _md_escape(r.get("therapeutic_window_tier", "")),
+                    _md_escape(r.get("therapeutic_window_tier_strict_ihc", r.get("therapeutic_window_tier", ""))),
                 ]
                 for _, r in curated_df.iterrows()
             ]
@@ -3059,9 +3075,9 @@ def _build_therapeutic_window_report_section(
                             "膵島TPM",
                             "HPA IHC",
                             "信頼度",
-                            "RNAリスク",
-                            "IHCリスク",
-                            "治療ウィンドウ区分",
+                            "部分IHC",
+                            "標準ティア",
+                            "厳格IHCティア",
                         ],
                         dep_rows,
                     ),
@@ -3082,7 +3098,9 @@ def _build_therapeutic_window_report_section(
                     _md_escape(r.get("vital_max_organ", "")),
                     _md_escape(r.get("hpa_vital_max_level", "")),
                     _md_escape(r.get("hpa_vital_max_reliability", "")),
+                    "⚠" if bool(r.get("partial_ihc_coverage", False)) else "－",
                     _md_escape(r.get("therapeutic_window_tier", "")),
+                    _md_escape(r.get("therapeutic_window_tier_strict_ihc", r.get("therapeutic_window_tier", ""))),
                 ]
                 for _, r in extra_df.head(10).iterrows()
             ]
@@ -3092,7 +3110,7 @@ def _build_therapeutic_window_report_section(
                     "##### サブタイプ上位非共通必須依存ヒット（抜粋最大10件）",
                     "",
                     _markdown_table(
-                        ["遺伝子", "抽出元", "最大TPM", "最大臓器", "HPA IHC", "信頼度", "治療ウィンドウ区分"],
+                        ["遺伝子", "抽出元", "最大TPM", "最大臓器", "HPA IHC", "信頼度", "部分IHC", "標準ティア", "厳格IHCティア"],
                         ex_rows,
                     ),
                 ]
@@ -3108,17 +3126,28 @@ def _build_therapeutic_window_report_section(
             "",
             (
                 f"- スクリーニング母数: **`{part_b.get('n_genome_wide_surfaceome_screened', 0):,}`** 遺伝子 → "
-                f"報告候補 **`{part_b.get('n_reported_candidates', 0)}`** 件（患者コホート検証 **`{part_b.get('n_patient_validated', 0)}`** 件）"
+                f"報告候補 **`{part_b.get('n_reported_candidates', 0)}`** 件"
+                f"（パネル収載 `patient_measured={part_b.get('n_patient_measured', 0)}`、"
+                f"対応サブタイプ発現 `patient_expressed_in_matched_subtype={part_b.get('n_patient_expressed_in_matched_subtype', 0)}`）"
             ),
-            f"- コンパートメント分類: {_fmt_counts(comp_counts)}",
-            f"- 治療ウィンドウ区分: {_fmt_counts(surf_tiers)}",
+            (
+                f"- モダリティ分類（`antigen_modality_class`）: {_fmt_counts(mod_counts)} / "
+                f"`adc_eligible={part_b.get('n_adc_eligible', 0)}`, `cart_eligible={part_b.get('n_cart_eligible', 0)}`, "
+                f"`extracellular_access_verified={part_b.get('n_extracellular_access_verified', 0)}`（全計算候補で未検証）"
+            ),
+            f"- 主コンパートメント分類: {_fmt_counts(comp_counts)}",
+            f"- `tcga_compartment_class`: {_fmt_counts(tcga_comp_counts)}",
+            f"- `target_os_compartment_class`: {_fmt_counts(os_comp_counts)}",
+            f"- 標準ティア: {_fmt_counts(surf_tiers)} / 厳格 IHC ティア（`therapeutic_window_tier_strict_ihc`）: {_fmt_counts(surf_tiers_strict)}",
             (
                 f"- **臨床陽性対照リカバリ**: **`{pos_ctrl.get('n_in_strict_hpa_surfaceome', 0)} / {pos_ctrl.get('n_total', 0)}`**"
                 f"（**`{rec_rate:.1f}%`**、`validated_plasma_membrane={pos_ctrl.get('n_validated_plasma_membrane', 0)}`、"
-                f"`predicted_membrane_only={pos_ctrl.get('n_predicted_membrane_only', 0)}`；HPA 膜注釈外: {not_hpa_str}）"
+                f"`predicted_membrane_only={pos_ctrl.get('n_predicted_membrane_only', 0)}`、"
+                f"`canonical_surface_antigen={pos_ctrl.get('n_canonical_surface_antigen', 0)}`、"
+                f"`adc_eligible={pos_ctrl.get('n_adc_eligible', 0)}`, `cart_eligible={pos_ctrl.get('n_cart_eligible', 0)}`；HPA 膜注釈外: {not_hpa_str}）"
             ),
             "",
-            f"> **クロスプラットフォーム単位整合ルール（重要）**: {pc_info.get('cross_platform_rule', 'TCGA-SARC の RSEM 生値から GTEx v10 TPM 生値を差し引く比較は一切行っていません。')}",
+            f"> **クロスプラットフォーム単位整合ルール（重要）**: {pc_info.get('cross_platform_rule', 'TCGA-SARC の RSEM 生値から GTEx v10 TPM 生値を差し引く比較は一切行っていません。')} {part_b.get('expression_ratio_note', '')}",
             "",
         ]
     )
@@ -3127,61 +3156,67 @@ def _build_therapeutic_window_report_section(
         lines.append(f"- **解釈上の注意**: {cav}")
 
     if not surf_df.empty and "compartment_class" in surf_df.columns:
-        valid_mask = (
-            surf_df["patient_validated"].fillna(False).astype(bool)
-            if "patient_validated" in surf_df.columns
+        measured_mask = (
+            surf_df["patient_measured"].fillna(False).astype(bool)
+            if "patient_measured" in surf_df.columns
             else pd.Series(True, index=surf_df.index)
         )
         tier_rank = {"Favorable": 0, "Moderate_Caution": 1, "High_Vital_Organ_Risk": 2}
+        ratio_col = "depmap_best_subtype_log2_tpm_p1_diff_vs_vital_max"
 
-        ti_df = surf_df[valid_mask & (surf_df["compartment_class"] == "tumor_intrinsic")].copy()
+        # Separate canonical ADC/CAR-T eligible putative_tumor_intrinsic candidates vs noncanonical/unconfirmed.
+        ti_df = surf_df[measured_mask & (surf_df["compartment_class"] == "putative_tumor_intrinsic")].copy()
         if not ti_df.empty:
+            ti_df["_adc_rank"] = (~ti_df.get("adc_eligible", pd.Series(False, index=ti_df.index)).fillna(False).astype(bool)).astype(int)
             ti_df["_tr"] = ti_df["therapeutic_window_tier"].map(tier_rank).fillna(3)
             ti_df = ti_df.sort_values(
-                ["_tr", "depmap_best_subtype_log2fc_vs_vital_max"],
-                ascending=[True, False],
+                ["_adc_rank", "_tr", ratio_col] if ratio_col in ti_df.columns else ["_adc_rank", "_tr"],
+                ascending=[True, True, False] if ratio_col in ti_df.columns else [True, True],
             ).head(12)
             ti_rows = [
                 [
                     _md_escape(r.get("gene_symbol", "")),
                     _md_escape(r.get("depmap_best_subtype", "")),
-                    _fmt_float(r.get("depmap_best_subtype_log2fc_vs_vital_max"), digits=2),
+                    _fmt_float(r.get(ratio_col), digits=2),
                     _fmt_float(r.get("vital_max_tpm"), digits=2),
-                    f"{_md_escape(r.get('hpa_vital_max_level', ''))} ({_md_escape(r.get('hpa_vital_max_reliability', ''))})",
-                    _md_escape(r.get("surface_evidence_tier", "")),
-                    _fmt_float(r.get("tcga_sarc_best_subtype_enrichment_log2"), digits=2),
-                    _fmt_float(r.get("tcga_sarc_rho_caf"), digits=2),
-                    _fmt_float(r.get("target_os_rho_caf"), digits=2),
+                    _md_escape(r.get("antigen_modality_class", "")),
+                    "✓" if bool(r.get("adc_eligible", False)) else "－",
+                    "✓" if bool(r.get("cart_eligible", False)) else "－",
+                    _md_escape(r.get("tcga_compartment_class", "")),
+                    _md_escape(r.get("target_os_compartment_class", "")),
                     _md_escape(r.get("therapeutic_window_tier", "")),
+                    _md_escape(r.get("therapeutic_window_tier_strict_ihc", r.get("therapeutic_window_tier", ""))),
                 ]
                 for _, r in ti_df.iterrows()
             ]
             lines.extend(
                 [
                     "",
-                    "##### 上位 `tumor_intrinsic` 候補（`Favorable` 優先・最大12件）",
+                    "##### 上位 `putative_tumor_intrinsic` 候補（`adc_eligible` 優先・最大12件）",
                     "",
                     _markdown_table(
                         [
                             "遺伝子",
                             "最良サブタイプ",
-                            "DepMap log2FC*",
+                            "log2_tpm_p1_diff*",
                             "最大TPM",
-                            "HPA IHC (信頼度)",
-                            "膜局在根拠",
-                            "TCGA強化(log2RSEM)†",
-                            "TCGA ρ_CAF",
-                            "TARGET ρ_CAF",
-                            "治療ウィンドウ区分",
+                            "モダリティ分類",
+                            "ADC適格",
+                            "CAR-T適格",
+                            "TCGA分類",
+                            "OS分類",
+                            "標準ティア",
+                            "厳格IHCティア",
                         ],
                         ti_rows,
                     ),
                     "",
-                    "> `*` `DepMap log2FC` は同一単位 `log2(TPM+1)` 対 GTEx v10 重要臓器最大 TPM。`†` `TCGA強化` はコホート内中央値差（`subtype_median - cohort_median`）のみであり GTEx との減算値ではありません。また `PRAME`/`CEP55`/`HMMR`/`SOX11` 等の細胞内/核関連タンパクは ADC/CAR-T 検討前に細胞外ドメインのトポロジー検証が必須です。",
+                    "> `*` `log2_tpm_p1_diff` は同一単位 `log2(TPM_tumor+1) - log2(TPM_normal+1)` の疑似カウント発現比であり、統計的発現変動解析（DE fold change）ではありません。全候補とも `extracellular_access_verified=False`（計算予測段階）であり、抗体・CAR-T 開発前に独立した細胞外ドメインのトポロジーおよびエピトープ検証が必須です。",
+                    "> **非正規/細胞内注記**: `CEP55`/`SOX11` は HPA 局在が `Uncertain` のため `validated_plasma_membrane` および正規抗体標的から除外されています。`RAPSN`/`HMMR`/`PRAME` も `noncanonical_or_intracellular`（`adc_eligible=False`, `cart_eligible=False`）として分離しています（ただし `PRAME` は細胞外エピトープ報告 **PubMed 29029482** とペプチド-HLA 標的化に関する文献注記 `special_literature_epitope_note` を保持し、検証済み ADC/CAR-T 標的とは扱いません）。",
                 ]
             )
 
-        caf_df = surf_df[valid_mask & (surf_df["compartment_class"] == "caf_stroma_enriched")].copy()
+        caf_df = surf_df[measured_mask & (surf_df["compartment_class"] == "caf_stroma_enriched")].copy()
         if not caf_df.empty:
             caf_df = caf_df.sort_values("tcga_sarc_rho_caf", ascending=False).head(12)
             caf_rows = [
@@ -3191,8 +3226,11 @@ def _build_therapeutic_window_report_section(
                     _fmt_float(r.get("tcga_sarc_rho_caf"), digits=2),
                     _fmt_float(r.get("target_os_rho_caf"), digits=2),
                     _fmt_float(r.get("vital_max_tpm"), digits=2),
-                    _md_escape(r.get("surface_evidence_tier", "")),
+                    _md_escape(r.get("antigen_modality_class", "")),
+                    "✓" if bool(r.get("adc_eligible", False)) else "－",
+                    "✓" if bool(r.get("cart_eligible", False)) else "－",
                     _md_escape(r.get("therapeutic_window_tier", "")),
+                    _md_escape(r.get("therapeutic_window_tier_strict_ihc", r.get("therapeutic_window_tier", ""))),
                     "✓" if bool(r.get("is_clinical_positive_control", False)) else "－",
                 ]
                 for _, r in caf_df.iterrows()
@@ -3209,8 +3247,11 @@ def _build_therapeutic_window_report_section(
                             "TCGA ρ_CAF",
                             "TARGET ρ_CAF",
                             "最大TPM",
-                            "膜局在根拠",
-                            "治療ウィンドウ区分",
+                            "モダリティ分類",
+                            "ADC適格",
+                            "CAR-T適格",
+                            "標準ティア",
+                            "厳格IHCティア",
                             "臨床陽性対照",
                         ],
                         caf_rows,
@@ -3229,11 +3270,12 @@ def _build_therapeutic_window_report_section(
                 [
                     _md_escape(r.get("gene_symbol", "")),
                     "○" if bool(r.get("in_strict_hpa_surfaceome", False)) else "×",
-                    _md_escape(r.get("surface_evidence_tier", "")),
-                    _md_escape(r.get("compartment_class", "")),
+                    _md_escape(r.get("antigen_modality_class", "")),
+                    "✓" if bool(r.get("adc_eligible", False)) else "－",
+                    "✓" if bool(r.get("cart_eligible", False)) else "－",
+                    _md_escape(r.get("tcga_compartment_class", "")),
+                    _md_escape(r.get("target_os_compartment_class", "")),
                     _fmt_float(r.get("vital_max_tpm"), digits=2),
-                    _fmt_float(r.get("tcga_sarc_rho_caf"), digits=2),
-                    _fmt_float(r.get("target_os_rho_caf"), digits=2),
                     _md_escape(r.get("therapeutic_window_tier", "")),
                 ]
                 for _, r in pc_df.iterrows()
@@ -3244,7 +3286,7 @@ def _build_therapeutic_window_report_section(
                     "##### 臨床陽性対照リカバリ一覧（23標的）",
                     "",
                     _markdown_table(
-                        ["遺伝子", "HPA厳格膜", "膜局在根拠", "コンパートメント", "最大TPM", "TCGA ρ_CAF", "TARGET ρ_CAF", "治療ウィンドウ区分"],
+                        ["遺伝子", "HPA厳格膜", "モダリティ分類", "ADC適格", "CAR-T適格", "TCGA分類", "OS分類", "最大TPM", "標準ティア"],
                         pc_rows,
                     ),
                 ]
