@@ -2220,6 +2220,10 @@ def _build_external_validation_report_section(
         "### 独立外部検証サマリー（Phase 3A: CTRP v2 & GDSC1/GDSC2）",
         "",
         "- 感度指標の統一符号規約: **AUC が低いほど肉腫が高感受性**（CTRP v2 ORCESTRA 版は `AUC = 1.0 - aac_recomputed`、GDSC1/2 は元の `AUC` を使用）。",
+        (
+            f"- PRISM 独立性判定範囲: `{external_audit.get('prism_reference_scope', 'unspecified')}`"
+            "（患者重複除去前の PRISM 測定済み `ModelID` と、同一 `PatientID` の兄弟株を重複側に分類）"
+        ),
         "- 外部図表: `external_validation_summary.png`",
         "",
     ]
@@ -2322,18 +2326,21 @@ def _build_external_validation_report_section(
 
     if not overlap_df.empty:
         ov_show = overlap_df[
-            (overlap_df["status"] == "evaluated")
+            (overlap_df["status"].isin(["evaluated", "evaluated_prism_meta_missing"]))
             & (overlap_df["cohort"].isin(["pan_sarcoma", "ewing_sarcoma"]))
         ]
         if not ov_show.empty:
+            def _fmt_opt_int(val: Any) -> str:
+                return str(int(val)) if pd.notna(val) else "－"
+
             ov_rows = [
                 [
                     str(r.get("dataset", "")),
                     str(r.get("cohort", "")),
                     _md_escape(r.get("drug_name", "")),
-                    str(int(r.get("n_external_sarcoma", 0))),
-                    str(int(r.get("n_prism_overlap_any", 0))),
-                    str(int(r.get("n_independent_non_prism_any", 0))),
+                    _fmt_opt_int(r.get("n_external_sarcoma")),
+                    _fmt_opt_int(r.get("n_prism_overlap_any")),
+                    _fmt_opt_int(r.get("n_independent_non_prism_any")),
                 ]
                 for _, r in ov_show.iterrows()
             ]

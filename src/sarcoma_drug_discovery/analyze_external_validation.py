@@ -520,22 +520,72 @@ def _aggregate_auc_matrix(mapped_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.Dat
 def _compute_prism_presence(
     prism_matrix: pd.DataFrame,
     prism_meta: pd.DataFrame,
-    prism_pan_ids: set[str],
-) -> tuple[set[str], dict[str, set[str]]]:
-    """Return (all_prism_sarcoma_ids, drug_name_canonical -> non-NaN prism sarcoma IDs)."""
-    any_ids = set(prism_pan_ids)
+    model_df: pd.DataFrame | None = None,
+) -> tuple[set[str], set[str], dict[str, set[str]], bool, bool]:
+    """Return (measured_ids, overlap_ref_ids, per_drug_ref_ids, has_line_ref, has_drug_ref).
+
+    Uses pre-deduplication PRISM measured rows (>=1 non-NaN value) and, when `PatientID` is
+    available in `model_df`, expands overlap reference sets to sibling cell lines from the same
+    patient so biologically non-independent lines are never labeled non-PRISM independent.
+    """
+    measured_ids: set[str] = set()
     if not prism_matrix.empty:
-        any_ids &= set(prism_matrix.index.astype(str))
+        num_mat = prism_matrix.apply(pd.to_numeric, errors="coerce")
+        has_meas = num_mat.notna().any(axis=1)
+        measured_ids = {
+            str(x).strip()
+            for x in prism_matrix.index[has_meas]
+            if str(x).strip() and str(x).strip().lower() not in {"nan", "none"}
+        }
+    has_line_ref = bool(measured_ids)
+
+    model_to_pid: dict[str, str] = {}
+    pid_to_models: dict[str, set[str]] = {}
+    if model_df is not None and not model_df.empty and {"ModelID", "PatientID"}.issubset(model_df.columns):
+        for mid_raw, pid_raw in zip(model_df["ModelID"], model_df["PatientID"]):
+            if pd.isna(mid_raw) or pd.isna(pid_raw):
+                continue
+            mid = str(mid_raw).strip()
+            pid = str(pid_raw).strip()
+            if not mid or not pid or pid.lower() in {"nan", "none"}:
+                continue
+            model_to_pid[mid] = pid
+            pid_to_models.setdefault(pid, set()).add(mid)
+
+    def _expand_by_patient(ids: set[str]) -> set[str]:
+        if not pid_to_models:
+            return set(ids)
+        expanded = set(ids)
+        for mid in ids:
+            pid = model_to_pid.get(mid)
+            if pid:
+                expanded.update(pid_to_models.get(pid, set()))
+        return expanded
+
+    any_ids = _expand_by_patient(measured_ids)
+    has_drug_ref = bool(
+        has_line_ref
+        and not prism_meta.empty
+        and {"compound_key", "drug_name"}.issubset(prism_meta.columns)
+    )
     per_drug: dict[str, set[str]] = {}
-    if not prism_matrix.empty and not prism_meta.empty and {"compound_key", "drug_name"}.issubset(prism_meta.columns):
+    if has_drug_ref:
         for ck, dname in zip(prism_meta["compound_key"], prism_meta["drug_name"]):
             cks = str(ck)
             if cks not in prism_matrix.columns:
                 continue
             canon = _canonical_drug_name(dname)
-            nn = set(prism_matrix[cks].dropna().index.astype(str)) & prism_pan_ids
-            per_drug.setdefault(canon, set()).update(nn)
-    return any_ids, per_drug
+            if not canon:
+                continue
+            col_num = pd.to_numeric(prism_matrix[cks], errors="coerce")
+            nn = {
+                str(x).strip()
+                for x in col_num.dropna().index
+                if str(x).strip() and str(x).strip().lower() not in {"nan", "none"}
+            }
+            if nn:
+                per_drug.setdefault(canon, set()).update(_expand_by_patient(nn))
+    return measured_ids, any_ids, per_drug, has_line_ref, has_drug_ref
 
 
 def evaluate_external_dataset(
@@ -555,9 +605,14 @@ def evaluate_external_dataset(
     crispr_seleno: pd.Series | None = None,
     *,
     has_prism_reference: bool = True,
+    has_prism_drug_reference: bool | None = None,
     include_subtype_means: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Evaluate external drug sensitivity matrix with strict PRISM overlap / non-PRISM split."""
+    has_line_ref = bool(has_prism_reference)
+    has_drug_ref = has_line_ref and bool(
+        has_line_ref if has_prism_drug_reference is None else has_prism_drug_reference
+    )
     ext_cfg = config.statistics.external_validation
     min_s = ext_cfg.min_samples_sarcoma
     min_c = ext_cfg.min_samples_control
@@ -604,10 +659,10 @@ def evaluate_external_dataset(
                             "drug_name": drug,
                             "status": "not_in_dataset",
                             "n_external_sarcoma": 0,
-                            "n_prism_overlap_any": 0 if has_prism_reference else np.nan,
-                            "n_prism_overlap_same_drug": 0 if has_prism_reference else np.nan,
-                            "n_independent_non_prism_any": 0 if has_prism_reference else np.nan,
-                            "n_independent_non_prism_same_drug": 0 if has_prism_reference else np.nan,
+                            "n_prism_overlap_any": 0 if has_line_ref else np.nan,
+                            "n_prism_overlap_same_drug": 0 if has_drug_ref else np.nan,
+                            "n_independent_non_prism_any": 0 if has_line_ref else np.nan,
+                            "n_independent_non_prism_same_drug": 0 if has_drug_ref else np.nan,
                         }
                     )
                 res_rows.append(
@@ -630,22 +685,37 @@ def evaluate_external_dataset(
 
             if not is_split_cohort:
                 s_ids = base_tested
-                if has_prism_reference:
+                if has_line_ref:
                     ov_any = set(base_tested) & prism_any_ids
-                    ov_same = set(base_tested) & same_drug_prism
-                    ov_rows.append(
-                        {
-                            "dataset": dataset_label,
-                            "cohort": cohort,
-                            "drug_name": drug,
-                            "status": "evaluated",
-                            "n_external_sarcoma": int(len(base_tested)),
-                            "n_prism_overlap_any": int(len(ov_any)),
-                            "n_prism_overlap_same_drug": int(len(ov_same)),
-                            "n_independent_non_prism_any": int(len(base_tested) - len(ov_any)),
-                            "n_independent_non_prism_same_drug": int(len(base_tested) - len(ov_same)),
-                        }
-                    )
+                    if has_drug_ref:
+                        ov_same = set(base_tested) & same_drug_prism
+                        ov_rows.append(
+                            {
+                                "dataset": dataset_label,
+                                "cohort": cohort,
+                                "drug_name": drug,
+                                "status": "evaluated",
+                                "n_external_sarcoma": int(len(base_tested)),
+                                "n_prism_overlap_any": int(len(ov_any)),
+                                "n_prism_overlap_same_drug": int(len(ov_same)),
+                                "n_independent_non_prism_any": int(len(base_tested) - len(ov_any)),
+                                "n_independent_non_prism_same_drug": int(len(base_tested) - len(ov_same)),
+                            }
+                        )
+                    else:
+                        ov_rows.append(
+                            {
+                                "dataset": dataset_label,
+                                "cohort": cohort,
+                                "drug_name": drug,
+                                "status": "evaluated_prism_meta_missing",
+                                "n_external_sarcoma": int(len(base_tested)),
+                                "n_prism_overlap_any": int(len(ov_any)),
+                                "n_prism_overlap_same_drug": np.nan,
+                                "n_independent_non_prism_any": int(len(base_tested) - len(ov_any)),
+                                "n_independent_non_prism_same_drug": np.nan,
+                            }
+                        )
                 else:
                     ov_rows.append(
                         {
@@ -661,7 +731,7 @@ def evaluate_external_dataset(
                         }
                     )
             else:
-                if not has_prism_reference:
+                if not has_line_ref:
                     res_rows.append(
                         {
                             "dataset": dataset_label,
@@ -936,25 +1006,34 @@ def run_analyze_external_validation(config: PipelineConfig, base_dir: Path) -> d
     model_fn = config.data.files.model.filename
     model_df = _read_optional_csv(raw_dir / model_fn) if model_fn else pd.DataFrame()
 
-    # Load preprocess summary for PRISM reference overlap detection.
-    summary_path = proc_dir / "preprocess_summary.json"
-    summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else {}
-    prism_pan_ids: set[str] = set()
-    if summary.get("cohorts"):
-        p_sub = summary["cohorts"].get("prism", {}).get("subtypes", {})
-        prism_pan_ids = set(str(x) for x in p_sub.get("pan_sarcoma", {}).get("model_ids", []))
-
+    # Load pre-deduplication PRISM measurements & metadata for overlap/independence detection.
     prism_matrix = _read_optional_csv(proc_dir / "prism_matrix.csv")
     if not prism_matrix.empty:
         prism_matrix = prism_matrix.set_index(prism_matrix.columns[0])
         prism_matrix.index = prism_matrix.index.astype(str).str.strip()
     prism_meta = _read_optional_csv(proc_dir / "prism_meta.csv")
-    has_prism_reference = bool(summary_path.exists() and prism_pan_ids)
-    prism_any_ids, prism_per_drug = _compute_prism_presence(prism_matrix, prism_meta, prism_pan_ids)
-    if not has_prism_reference:
+    (
+        prism_measured_ids,
+        prism_any_ids,
+        prism_per_drug,
+        has_prism_line_reference,
+        has_prism_drug_reference,
+    ) = _compute_prism_presence(prism_matrix, prism_meta, model_df)
+    prism_reference_scope = (
+        "pre_dedup_measured_model_and_patient_ids"
+        if (not model_df.empty and {"ModelID", "PatientID"}.issubset(model_df.columns))
+        else "pre_dedup_measured_model_ids"
+    )
+    if not has_prism_line_reference:
         logger.warning(
-            "PRISM reference cohorts unavailable (missing preprocess_summary.json or empty pan_sarcoma); "
+            "PRISM cell-line reference unavailable (missing or empty prism_matrix.csv); "
             "overlap/independence splits will be marked 'prism_reference_missing'."
+        )
+    elif not has_prism_drug_reference:
+        logger.warning(
+            "PRISM compound metadata unavailable (missing or invalid prism_meta.csv); "
+            "cell-line overlap will still be evaluated, while same-drug overlap counts will be NaN "
+            "('evaluated_prism_meta_missing')."
         )
 
     # Load CRISPR GPX4 & seleno_core_score for functional correlation in CTRP v2.
@@ -1015,7 +1094,7 @@ def run_analyze_external_validation(config: PipelineConfig, base_dir: Path) -> d
         c_meta["n_control_dedup"] = int(len(c_cohorts.get("control", [])))
         c_meta["n_sarcoma_non_prism"] = (
             int(len([x for x in c_cohorts.get("pan_sarcoma", []) if x not in prism_any_ids]))
-            if has_prism_reference
+            if has_prism_line_reference
             else None
         )
         ctrp_cov = _build_covs(c_cohorts)
@@ -1045,7 +1124,8 @@ def run_analyze_external_validation(config: PipelineConfig, base_dir: Path) -> d
             prism_per_drug,
             crispr_gpx4=crispr_gpx4,
             crispr_seleno=crispr_seleno,
-            has_prism_reference=has_prism_reference,
+            has_prism_reference=has_prism_line_reference,
+            has_prism_drug_reference=has_prism_drug_reference,
             include_subtype_means=True,
         )
         for col in CTRP_OUT_COLS:
@@ -1074,7 +1154,7 @@ def run_analyze_external_validation(config: PipelineConfig, base_dir: Path) -> d
         g_meta["n_control_dedup"] = int(len(g_cohorts.get("control", [])))
         g_meta["n_sarcoma_non_prism"] = (
             int(len([x for x in g_cohorts.get("pan_sarcoma", []) if x not in prism_any_ids]))
-            if has_prism_reference
+            if has_prism_line_reference
             else None
         )
         g_cov = _build_covs(g_cohorts)
@@ -1098,7 +1178,8 @@ def run_analyze_external_validation(config: PipelineConfig, base_dir: Path) -> d
             config,
             prism_any_ids,
             prism_per_drug,
-            has_prism_reference=has_prism_reference,
+            has_prism_reference=has_prism_line_reference,
+            has_prism_drug_reference=has_prism_drug_reference,
             include_subtype_means=False,
         )
         for col in GDSC_OUT_COLS:
@@ -1127,7 +1208,12 @@ def run_analyze_external_validation(config: PipelineConfig, base_dir: Path) -> d
 
     audit: dict[str, Any] = {
         "enabled": True,
-        "has_prism_reference": has_prism_reference,
+        "has_prism_reference": has_prism_line_reference,
+        "has_prism_line_reference": has_prism_line_reference,
+        "has_prism_drug_reference": has_prism_drug_reference,
+        "prism_reference_scope": prism_reference_scope,
+        "n_prism_measured_models": int(len(prism_measured_ids)),
+        "n_prism_overlap_reference_models": int(len(prism_any_ids)),
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "sources": audit_sources,
         "n_ctrp_rows": int(len(ctrp_df)),

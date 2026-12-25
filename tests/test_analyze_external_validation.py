@@ -200,9 +200,15 @@ def test_missing_prism_reference_marks_independence_unknown(tmp_path) -> None:
     cfg.data.files.gdsc1.filename = None
     cfg.data.files.omics_expression.filename = None
 
-    # Intentionally omit preprocess_summary.json!
+    # Intentionally omit prism_matrix.csv / prism_meta.csv even if preprocess_summary.json exists.
+    (proc / "preprocess_summary.json").write_text(
+        json.dumps({"cohorts": {"prism": {"subtypes": {"pan_sarcoma": {"model_ids": ["S1"]}}}}}),
+        encoding="utf-8",
+    )
     audit = run_analyze_external_validation(cfg, tmp_path)
     assert audit["has_prism_reference"] is False
+    assert audit["has_prism_line_reference"] is False
+    assert audit["has_prism_drug_reference"] is False
     assert audit["sources"]["ctrp_v2"]["n_sarcoma_non_prism"] is None
 
     ctrp_df = pd.read_csv(tmp_path / "results" / "external_ctrp_gpx4_validation.csv")
@@ -217,6 +223,148 @@ def test_missing_prism_reference_marks_independence_unknown(tmp_path) -> None:
     assert ov_row["status"] == "prism_reference_missing"
     assert pd.isna(ov_row["n_prism_overlap_any"])
     assert pd.isna(ov_row["n_independent_non_prism_any"])
+    assert pd.isna(ov_row["n_prism_overlap_same_drug"])
+    assert pd.isna(ov_row["n_independent_non_prism_same_drug"])
+
+
+def test_pre_dedup_prism_measured_and_same_patient_lines_not_independent(tmp_path) -> None:
+    cfg = load_config("config.yaml")
+    raw = tmp_path / "data" / "raw"
+    proc = tmp_path / "data" / "processed"
+    raw.mkdir(parents=True)
+    proc.mkdir(parents=True)
+
+    # PT_DEDUP: S_REP kept in dedup summary, S_DROPPED still measured in prism_matrix.csv
+    # PT_SIB: S_PRISM_ONLY measured in prism_matrix.csv, S_EXT_SIB only in external screen
+    # S_INDEP1..S_INDEP3: genuinely non-PRISM independent patients
+    sarc_rows = [
+        {"ModelID": "S_REP", "PatientID": "PT_DEDUP", "StrippedCellLineName": "S_REP", "OncotreeLineage": "Bone", "OncotreePrimaryDisease": "Ewing Sarcoma", "OncotreeSubtype": "Ewing Sarcoma"},
+        {"ModelID": "S_DROPPED", "PatientID": "PT_DEDUP", "StrippedCellLineName": "S_DROPPED", "OncotreeLineage": "Bone", "OncotreePrimaryDisease": "Ewing Sarcoma", "OncotreeSubtype": "Ewing Sarcoma"},
+        {"ModelID": "S_PRISM_ONLY", "PatientID": "PT_SIB", "StrippedCellLineName": "S_PRISM_ONLY", "OncotreeLineage": "Soft Tissue", "OncotreePrimaryDisease": "Rhabdomyosarcoma", "OncotreeSubtype": "Alveolar Rhabdomyosarcoma"},
+        {"ModelID": "S_EXT_SIB", "PatientID": "PT_SIB", "StrippedCellLineName": "S_EXT_SIB", "OncotreeLineage": "Soft Tissue", "OncotreePrimaryDisease": "Rhabdomyosarcoma", "OncotreeSubtype": "Alveolar Rhabdomyosarcoma"},
+        {"ModelID": "S_INDEP1", "PatientID": "PT_I1", "StrippedCellLineName": "S_INDEP1", "OncotreeLineage": "Bone", "OncotreePrimaryDisease": "Osteosarcoma", "OncotreeSubtype": "Osteosarcoma"},
+        {"ModelID": "S_INDEP2", "PatientID": "PT_I2", "StrippedCellLineName": "S_INDEP2", "OncotreeLineage": "Bone", "OncotreePrimaryDisease": "Osteosarcoma", "OncotreeSubtype": "Osteosarcoma"},
+        {"ModelID": "S_INDEP3", "PatientID": "PT_I3", "StrippedCellLineName": "S_INDEP3", "OncotreeLineage": "Bone", "OncotreePrimaryDisease": "Osteosarcoma", "OncotreeSubtype": "Osteosarcoma"},
+    ]
+    ctrl_ids = [f"C{i}" for i in range(12)]
+    ctrl_rows = [
+        {"ModelID": m, "PatientID": f"PT_{m}", "StrippedCellLineName": m, "OncotreeLineage": "Lung", "OncotreePrimaryDisease": "Lung Adenocarcinoma", "OncotreeSubtype": "Lung Adenocarcinoma"}
+        for m in ctrl_ids
+    ]
+    pd.DataFrame(sarc_rows + ctrl_rows).to_csv(raw / "Model.csv", index=False)
+
+    # Pre-dedup PRISM matrix includes S_DROPPED & S_PRISM_ONLY (not S_EXT_SIB or S_INDEP*)
+    prism_mat = pd.DataFrame(
+        {"CK_ERASTIN": [0.4, 0.45, 0.5, 0.8]},
+        index=["S_REP", "S_DROPPED", "S_PRISM_ONLY", "C0"],
+    )
+    prism_mat.index.name = "ModelID"
+    prism_mat.to_csv(proc / "prism_matrix.csv")
+    pd.DataFrame([{"compound_key": "CK_ERASTIN", "drug_name": "ERASTIN"}]).to_csv(proc / "prism_meta.csv", index=False)
+
+    # Post-dedup summary intentionally contains only S_REP to simulate the bug
+    (proc / "preprocess_summary.json").write_text(
+        json.dumps({"cohorts": {"prism": {"subtypes": {"pan_sarcoma": {"model_ids": ["S_REP"]}}}}}),
+        encoding="utf-8",
+    )
+
+    ext_sarc = ["S_DROPPED", "S_EXT_SIB", "S_INDEP1", "S_INDEP2", "S_INDEP3"]
+    ctrp_rows = [
+        {"cell_line": m, "drug_name": "Erastin", "aac": 0.7 if m in ext_sarc else 0.2}
+        for m in ext_sarc + ctrl_ids
+    ]
+    pd.DataFrame(ctrp_rows).to_csv(raw / "mock_ctrp.csv", index=False)
+
+    cfg.data.files.model.filename = "Model.csv"
+    cfg.data.files.ctrp_v2.filename = "mock_ctrp.csv"
+    cfg.data.files.gdsc2.filename = None
+    cfg.data.files.gdsc1.filename = None
+    cfg.data.files.omics_expression.filename = None
+
+    audit = run_analyze_external_validation(cfg, tmp_path)
+    assert audit["has_prism_line_reference"] is True
+    assert audit["has_prism_drug_reference"] is True
+    assert audit["prism_reference_scope"] == "pre_dedup_measured_model_and_patient_ids"
+    assert audit["n_prism_measured_models"] == 4
+    assert audit["sources"]["ctrp_v2"]["n_sarcoma_non_prism"] == 3
+
+    ov_df = pd.read_csv(tmp_path / "results" / "external_cell_line_overlap.csv")
+    ov_r = ov_df[(ov_df["cohort"] == "pan_sarcoma") & (ov_df["drug_name"] == "ERASTIN")].iloc[0]
+    assert ov_r["status"] == "evaluated"
+    assert int(ov_r["n_external_sarcoma"]) == 5
+    assert int(ov_r["n_prism_overlap_any"]) == 2
+    assert int(ov_r["n_prism_overlap_same_drug"]) == 2
+    assert int(ov_r["n_independent_non_prism_any"]) == 3
+    assert int(ov_r["n_independent_non_prism_same_drug"]) == 3
+
+    ctrp_df = pd.read_csv(tmp_path / "results" / "external_ctrp_gpx4_validation.csv")
+    indep = ctrp_df[(ctrp_df["cohort"] == "pan_sarcoma_non_prism_independent") & (ctrp_df["drug_name"] == "ERASTIN")].iloc[0]
+    ov = ctrp_df[(ctrp_df["cohort"] == "pan_sarcoma_prism_overlap") & (ctrp_df["drug_name"] == "ERASTIN")].iloc[0]
+    assert int(indep["n_sarcoma"]) == 3
+    assert int(ov["n_sarcoma"]) == 2
+
+
+def test_missing_prism_meta_separates_line_and_drug_overlap_reference(tmp_path) -> None:
+    cfg = load_config("config.yaml")
+    raw = tmp_path / "data" / "raw"
+    proc = tmp_path / "data" / "processed"
+    raw.mkdir(parents=True)
+    proc.mkdir(parents=True)
+
+    s_ids = ["S1", "S2", "S3", "S4"]
+    ctrl_ids = [f"C{i}" for i in range(12)]
+    model_rows = [
+        {"ModelID": m, "StrippedCellLineName": m, "OncotreeLineage": "Bone", "OncotreePrimaryDisease": "Osteosarcoma", "OncotreeSubtype": "Osteosarcoma"}
+        for m in s_ids
+    ] + [
+        {"ModelID": m, "StrippedCellLineName": m, "OncotreeLineage": "Lung", "OncotreePrimaryDisease": "Lung Adenocarcinoma", "OncotreeSubtype": "Lung Adenocarcinoma"}
+        for m in ctrl_ids
+    ]
+    pd.DataFrame(model_rows).to_csv(raw / "Model.csv", index=False)
+
+    # Provide prism_matrix.csv (S1 measured) but intentionally omit prism_meta.csv.
+    prism_mat = pd.DataFrame({"CK1": [0.4, 0.9]}, index=["S1", "C0"])
+    prism_mat.index.name = "ModelID"
+    prism_mat.to_csv(proc / "prism_matrix.csv")
+
+    ctrp_rows = [
+        {"cell_line": m, "drug_name": "1S,3R-RSL-3", "aac": 0.7 if m in s_ids else 0.2}
+        for m in s_ids + ctrl_ids
+    ]
+    pd.DataFrame(ctrp_rows).to_csv(raw / "mock_ctrp.csv", index=False)
+
+    cfg.data.files.model.filename = "Model.csv"
+    cfg.data.files.ctrp_v2.filename = "mock_ctrp.csv"
+    cfg.data.files.gdsc2.filename = None
+    cfg.data.files.gdsc1.filename = None
+    cfg.data.files.omics_expression.filename = None
+
+    audit = run_analyze_external_validation(cfg, tmp_path)
+    assert audit["has_prism_reference"] is True
+    assert audit["has_prism_line_reference"] is True
+    assert audit["has_prism_drug_reference"] is False
+    assert audit["sources"]["ctrp_v2"]["n_sarcoma_non_prism"] == 3
+
+    ov_df = pd.read_csv(tmp_path / "results" / "external_cell_line_overlap.csv")
+    ov_r = ov_df[(ov_df["cohort"] == "pan_sarcoma") & (ov_df["drug_name"] == "RSL3")].iloc[0]
+    assert ov_r["status"] == "evaluated_prism_meta_missing"
+    assert int(ov_r["n_external_sarcoma"]) == 4
+    assert int(ov_r["n_prism_overlap_any"]) == 1
+    assert int(ov_r["n_independent_non_prism_any"]) == 3
+    assert pd.isna(ov_r["n_prism_overlap_same_drug"])
+    assert pd.isna(ov_r["n_independent_non_prism_same_drug"])
+
+    ov_miss = ov_df[(ov_df["cohort"] == "pan_sarcoma") & (ov_df["drug_name"] == "FIN56")].iloc[0]
+    assert ov_miss["status"] == "not_in_dataset"
+    assert int(ov_miss["n_prism_overlap_any"]) == 0
+    assert int(ov_miss["n_independent_non_prism_any"]) == 0
+    assert pd.isna(ov_miss["n_prism_overlap_same_drug"])
+    assert pd.isna(ov_miss["n_independent_non_prism_same_drug"])
+
+    ctrp_df = pd.read_csv(tmp_path / "results" / "external_ctrp_gpx4_validation.csv")
+    indep = ctrp_df[(ctrp_df["cohort"] == "pan_sarcoma_non_prism_independent") & (ctrp_df["drug_name"] == "RSL3")].iloc[0]
+    assert indep["status"] == "evaluated"
+    assert int(indep["n_sarcoma"]) == 3
 
 
 def test_run_analyze_external_validation_missing_files_safe(tmp_path) -> None:
