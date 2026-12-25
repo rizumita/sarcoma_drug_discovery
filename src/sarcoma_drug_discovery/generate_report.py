@@ -2359,6 +2359,134 @@ def _build_external_validation_report_section(
     return lines
 
 
+def _build_patient_cohort_report_section(
+    patient_audit: dict[str, Any],
+    pathway_df: pd.DataFrame,
+    survival_df: pd.DataFrame,
+    tme_corr_df: pd.DataFrame,
+) -> list[str]:
+    """Render Phase 3B TCGA-SARC patient cohort summary in results/report.md."""
+    if not patient_audit or not patient_audit.get("source_present"):
+        return []
+
+    lm = patient_audit.get("load_meta", {})
+    sub_counts = lm.get("subtype_counts", {})
+    sub_str = ", ".join(f"{k}={v}" for k, v in sub_counts.items())
+    lines: list[str] = [
+        "",
+        "### 実患者コホート照合サマリー（Phase 3B: TCGA-SARC PanCancer Atlas）",
+        "",
+        f"- 解析患者数: **`{lm.get('n_patients_analyzed', 0)}`**（重複除去 `{lm.get('n_duplicate_samples_removed', 0)}`、正常検体除外 `{lm.get('n_normal_samples_excluded', 0)}`、非肉腫組織除外 `{lm.get('n_excluded_non_sarcoma_histology', 0)}`）",
+        f"- サブタイプ内訳: {sub_str}",
+        f"- 発現変換: `{lm.get('expression_transform', 'unknown')}` / 外部図表: `patient_tcga_sarc_summary.png`",
+        f"- **カバレッジ上の注意**: {patient_audit.get('pediatric_coverage_note', '')}",
+        f"- **バルク純度の限界**: {patient_audit.get('bulk_purity_limitation_note', '')}",
+        "",
+    ]
+
+    if not pathway_df.empty:
+        kw_rows = pathway_df[
+            (pathway_df["subtype"] == "all_tcga_sarc")
+            & (pathway_df["signature_group"] == "primary_pathway")
+        ]
+        if not kw_rows.empty:
+            p_rows = [
+                [
+                    _md_escape(r.get("signature", "")),
+                    f"{int(r.get('n_genes_present', 0))}/{int(r.get('n_genes_total', 0))}",
+                    _fmt_float(r.get("mean_log2_expr"), digits=2),
+                    _fmt_float(r.get("kw_stat_across_subtypes"), digits=2),
+                    _fmt_float(r.get("kw_p_across_subtypes")),
+                    _fmt_float(r.get("kw_panel_bh_fdr")),
+                ]
+                for _, r in kw_rows.iterrows()
+            ]
+            lines.extend(
+                [
+                    "#### サブタイプ横断発現差（Kruskal-Wallis、`patient_tcga_sarc_pathway_scores.csv`）",
+                    "",
+                    _markdown_table(
+                        ["シグネチャ", "遺伝子数", "平均log2発現", "KW統計量", "KW p", "パネルFDR"],
+                        p_rows,
+                    ),
+                    "",
+                ]
+            )
+
+    if not survival_df.empty:
+        sv_ev = survival_df[
+            (survival_df["status"] == "evaluated")
+            & (survival_df["signature_group"] == "primary_pathway")
+        ]
+        if not sv_ev.empty:
+            s_rows = []
+            for _, r in sv_ev.iterrows():
+                ci_str = (
+                    f"[{_fmt_float(r.get('adj_ci95_low'), digits=2)}, {_fmt_float(r.get('adj_ci95_high'), digits=2)}]"
+                    if pd.notna(r.get("adj_ci95_low")) and pd.notna(r.get("adj_ci95_high"))
+                    else "－"
+                )
+                ph_ok = r.get("ph_assumption_ok")
+                ph_str = "OK" if ph_ok is True else ("要注意" if ph_ok is False else "－")
+                s_rows.append(
+                    [
+                        str(r.get("endpoint", "")),
+                        _md_escape(r.get("signature", "")),
+                        f"{int(r.get('n_events', 0))}/{int(r.get('n_patients', 0))}",
+                        _fmt_float(r.get("logrank_p")),
+                        _fmt_float(r.get("uni_hr"), digits=2),
+                        _fmt_float(r.get("adj_hr"), digits=2),
+                        ci_str,
+                        _fmt_float(r.get("adj_p")),
+                        _fmt_float(r.get("panel_bh_fdr_adj")),
+                        _fmt_float(r.get("tme_adj_hr"), digits=2),
+                        _fmt_float(r.get("tme_adj_p")),
+                        ph_str,
+                    ]
+                )
+            lines.extend(
+                [
+                    "#### 生存解析（OS / PFS、1 SD あたり、`patient_tcga_sarc_survival.csv`）",
+                    "",
+                    _markdown_table(
+                        ["Endpoint", "シグネチャ", "イベント/n", "Log-rank p", "単変量HR", "調整HR", "95% CI", "調整p", "調整FDR", "TME調整HR", "TME調整p", "PH仮定"],
+                        s_rows,
+                    ),
+                    "",
+                ]
+            )
+
+    if not tme_corr_df.empty:
+        top_tme = tme_corr_df.reindex(
+            tme_corr_df["subtype_adj_p"].fillna(1.0).sort_values().index
+        ).head(15)
+        t_rows = [
+            [
+                _md_escape(r.get("primary_signature", "")),
+                _md_escape(r.get("tme_or_confounder", "")),
+                _fmt_float(r.get("spearman_rho"), digits=2),
+                _fmt_float(r.get("spearman_p")),
+                _fmt_float(r.get("subtype_adj_beta"), digits=2),
+                _fmt_float(r.get("subtype_adj_p")),
+                _fmt_float(r.get("panel_bh_fdr_subtype_adj")),
+            ]
+            for _, r in top_tme.iterrows()
+        ]
+        lines.extend(
+            [
+                "#### 腫瘍免疫微小環境（TME）・増殖スコアとの相関（上位15ペア、`patient_tcga_sarc_tme_correlations.csv`）",
+                "",
+                _markdown_table(
+                    ["主要シグネチャ", "TME/交絡指標", "Spearman ρ", "Spearman p", "サブタイプ調整β", "調整p", "調整FDR"],
+                    t_rows,
+                ),
+                "",
+            ]
+        )
+
+    return lines
+
+
 def run_generate_report(
     config: PipelineConfig,
     base_dir: Path,
@@ -2448,6 +2576,13 @@ def run_generate_report(
     ext_ctrp_df = _read_optional_csv(results_dir / "external_ctrp_gpx4_validation.csv") if external_val_audit else pd.DataFrame()
     ext_gdsc_df = _read_optional_csv(results_dir / "external_gdsc_drug_validation.csv") if external_val_audit else pd.DataFrame()
     ext_ov_df = _read_optional_csv(results_dir / "external_cell_line_overlap.csv") if external_val_audit else pd.DataFrame()
+    patient_cohort_audit: dict[str, Any] = {}
+    pca_path = proc_dir / "patient_cohort_audit.json"
+    if config.statistics.patient_cohort.enabled and pca_path.exists():
+        patient_cohort_audit = json.loads(pca_path.read_text(encoding="utf-8"))
+    pc_pw_df = _read_optional_csv(results_dir / "patient_tcga_sarc_pathway_scores.csv") if patient_cohort_audit else pd.DataFrame()
+    pc_sv_df = _read_optional_csv(results_dir / "patient_tcga_sarc_survival.csv") if patient_cohort_audit else pd.DataFrame()
+    pc_tme_df = _read_optional_csv(results_dir / "patient_tcga_sarc_tme_correlations.csv") if patient_cohort_audit else pd.DataFrame()
     cohorts = summary["cohorts"]
     crispr_subtypes = cohorts["crispr"]["subtypes"]
     prism_subtypes = cohorts["prism"]["subtypes"]
@@ -2558,6 +2693,9 @@ def run_generate_report(
 
     if external_val_audit and (results_dir / "external_validation_summary.png").exists():
         generated["external_validation_summary"] = results_dir / "external_validation_summary.png"
+
+    if patient_cohort_audit and (results_dir / "patient_tcga_sarc_summary.png").exists():
+        generated["patient_tcga_sarc_summary"] = results_dir / "patient_tcga_sarc_summary.png"
 
     # 3. Markdown report (7 sections).
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -2749,6 +2887,8 @@ def run_generate_report(
     for ext_key, ext_info in external_val_audit.get("sources", {}).items():
         if isinstance(ext_info, dict) and ext_info.get("sha256"):
             input_hashes[ext_key] = str(ext_info["sha256"])
+    if patient_cohort_audit.get("sha256"):
+        input_hashes["tcga_sarc_tarball"] = str(patient_cohort_audit["sha256"])
     if pk_audit.get("sha256"):
         input_hashes["pk_reference_csv"] = str(pk_audit["sha256"])
     if fusion_audit.get("sha256"):
@@ -2897,6 +3037,9 @@ def run_generate_report(
     external_val_section_lines = _build_external_validation_report_section(
         external_val_audit, ext_ctrp_df, ext_gdsc_df, ext_ov_df
     )
+    patient_cohort_section_lines = _build_patient_cohort_report_section(
+        patient_cohort_audit, pc_pw_df, pc_sv_df, pc_tme_df
+    )
     fusion_citation_line = (
         f"- **DepMap 融合遺伝子**: `{fusion_audit['filename']}` (SHA-256: `{str(fusion_audit.get('sha256', ''))[:16]}...`)"
         if fusion_audit.get("filename")
@@ -2949,6 +3092,7 @@ def run_generate_report(
             *dossier_section_lines,
             *sensitivity_section_lines,
             *external_val_section_lines,
+            *patient_cohort_section_lines,
             "",
             "## 6. 解析の限界（Limitations）と Phase 2 推奨事項",
             "",
@@ -2992,6 +3136,7 @@ def run_generate_report(
         "dossier_audit": dossier_audit,
         "sensitivity_audit": sensitivity_audit,
         "external_val_audit": external_val_audit,
+        "patient_cohort_audit": patient_cohort_audit,
         "exclusion_summary": {
             "excluded_non_cancer_or_type": cohorts.get("excluded_non_cancer_or_type", 0),
             "common_essentials_count": summary.get("common_essentials_count", 0),

@@ -104,6 +104,11 @@ data:
       url: "https://cog.sanger.ac.uk/cancerrxgene/GDSC_release8.5/GDSC1_fitted_dose_response_27Oct23.xlsx"
       required_columns: []
       sha256: null
+    tcga_sarc_tarball:
+      filename: "sarc_tcga_pan_can_atlas_2018.tar.gz"
+      url: "https://www.cbioportal.org/api/studies/sarc_tcga_pan_can_atlas_2018"
+      required_columns: []
+      sha256: null
 
 cohort:
   sarcoma_lineages:
@@ -298,6 +303,14 @@ statistics:
       - "TRIFLURIDINE"
       - "VORELOXIN"
       - "TRILACICLIB"
+  patient_cohort:
+    enabled: true
+    min_samples_subtype: 5
+    min_events_survival: 10
+    min_corr_samples: 20
+    endpoints:
+      - "OS"
+      - "PFS"
 
 approval:
   reference_csv: "data/reference/pmda_approved.csv"

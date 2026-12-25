@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import json
 import logging
 import os
+import tarfile
+from collections.abc import Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -28,6 +33,159 @@ def compute_sha256(path: Path, chunk_size: int = 1024 * 1024) -> str:
         while chunk := fh.read(chunk_size):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def download_cbioportal_study_tarball(
+    study_api_url: str,
+    dest: Path,
+    gene_symbols: Sequence[str],
+    *,
+    expected_sha256: str | None = None,
+    timeout: float = 60.0,
+) -> Path:
+    """Fetch a cBioPortal study via REST API and package a standard `.tar.gz` bundle."""
+    cleaned = study_api_url.rstrip("/")
+    marker = "/studies/"
+    if marker not in cleaned:
+        raise DataFetchError(f"Invalid cBioPortal study API URL: {study_api_url}")
+    api_base, study_id = cleaned.split(marker, 1)
+    study_id = study_id.split("/")[0].strip()
+    if not study_id:
+        raise DataFetchError(f"Could not parse study_id from URL: {study_api_url}")
+
+    # 1. Patient clinical table
+    r_pat = requests.get(
+        f"{api_base}/studies/{study_id}/clinical-data",
+        params={"clinicalDataType": "PATIENT", "pageSize": 100000},
+        timeout=timeout,
+    )
+    r_pat.raise_for_status()
+    pat_rows = r_pat.json()
+    pat_df = pd.DataFrame(pat_rows)
+    if pat_df.empty:
+        raise DataFetchError(f"Empty patient clinical response for study {study_id}")
+    pat_piv = (
+        pat_df.pivot_table(
+            index="patientId",
+            columns="clinicalAttributeId",
+            values="value",
+            aggfunc="first",
+        )
+        .reset_index()
+        .rename(columns={"patientId": "PATIENT_ID"})
+    )
+    pat_piv = pat_piv.sort_values("PATIENT_ID")
+
+    # 2. Sample clinical table
+    r_smp = requests.get(
+        f"{api_base}/studies/{study_id}/clinical-data",
+        params={"clinicalDataType": "SAMPLE", "pageSize": 100000},
+        timeout=timeout,
+    )
+    r_smp.raise_for_status()
+    smp_rows = r_smp.json()
+    smp_df = pd.DataFrame(smp_rows)
+    if smp_df.empty:
+        raise DataFetchError(f"Empty sample clinical response for study {study_id}")
+    smp_piv = (
+        smp_df.pivot_table(
+            index=["patientId", "sampleId"],
+            columns="clinicalAttributeId",
+            values="value",
+            aggfunc="first",
+        )
+        .reset_index()
+        .rename(columns={"patientId": "PATIENT_ID", "sampleId": "SAMPLE_ID"})
+    )
+    smp_piv = smp_piv.sort_values(["PATIENT_ID", "SAMPLE_ID"])
+    sample_ids = sorted(smp_piv["SAMPLE_ID"].astype(str).unique().tolist())
+
+    # 3. Resolve HUGO gene symbols -> Entrez IDs
+    uniq_genes = sorted({str(g).strip().upper() for g in gene_symbols if str(g).strip()})
+    r_genes = requests.post(
+        f"{api_base}/genes/fetch",
+        params={"geneIdType": "HUGO_GENE_SYMBOL"},
+        json=uniq_genes,
+        timeout=timeout,
+    )
+    r_genes.raise_for_status()
+    gene_objs = r_genes.json()
+    entrez_to_hugo: dict[int, str] = {}
+    for obj in gene_objs:
+        eid = obj.get("entrezGeneId")
+        sym = str(obj.get("hugoGeneSymbol", "")).strip().upper()
+        if eid is not None and sym:
+            entrez_to_hugo[int(eid)] = sym
+    unresolved = sorted(set(uniq_genes) - set(entrez_to_hugo.values()))
+    if unresolved:
+        logger.warning("cBioPortal unresolved gene symbols (%d): %s", len(unresolved), unresolved)
+    if not entrez_to_hugo:
+        raise DataFetchError(f"No gene symbols resolved via cBioPortal API for {study_id}")
+
+    # 4. Fetch RNA-seq v2 RSEM expression matrix
+    profile_id = f"{study_id}_rna_seq_v2_mrna"
+    r_mol = requests.post(
+        f"{api_base}/molecular-profiles/{profile_id}/molecular-data/fetch",
+        json={"entrezGeneIds": sorted(entrez_to_hugo.keys()), "sampleIds": sample_ids},
+        timeout=timeout,
+    )
+    r_mol.raise_for_status()
+    mol_rows = r_mol.json()
+    mol_df = pd.DataFrame(mol_rows)
+    if mol_df.empty:
+        raise DataFetchError(f"Empty expression response from {profile_id}")
+    mol_df["Hugo_Symbol"] = mol_df["entrezGeneId"].astype(int).map(entrez_to_hugo)
+    expr_piv = mol_df.pivot_table(
+        index=["Hugo_Symbol", "entrezGeneId"],
+        columns="sampleId",
+        values="value",
+        aggfunc="median",
+    ).reset_index()
+    expr_piv = expr_piv.rename(columns={"entrezGeneId": "Entrez_Gene_Id"})
+    ordered_samples = sorted(c for c in expr_piv.columns if c not in {"Hugo_Symbol", "Entrez_Gene_Id"})
+    expr_piv = expr_piv[["Hugo_Symbol", "Entrez_Gene_Id"] + ordered_samples].sort_values("Hugo_Symbol")
+
+    meta_fetch = {
+        "study_id": study_id,
+        "api_url": study_api_url,
+        "molecular_profile_id": profile_id,
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
+        "n_patients": int(len(pat_piv)),
+        "n_samples": int(len(smp_piv)),
+        "n_genes_requested": int(len(uniq_genes)),
+        "n_genes_resolved": int(len(entrez_to_hugo)),
+        "unresolved_genes": unresolved,
+        "n_expression_rows": int(len(expr_piv)),
+    }
+
+    # 5. Atomically write deterministic .tar.gz archive
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part_path = dest.with_suffix(dest.suffix + ".part")
+    files_to_pack: list[tuple[str, bytes]] = [
+        (f"{study_id}/data_clinical_patient.txt", pat_piv.to_csv(sep="\t", index=False).encode("utf-8")),
+        (f"{study_id}/data_clinical_sample.txt", smp_piv.to_csv(sep="\t", index=False).encode("utf-8")),
+        (f"{study_id}/data_mrna_seq_v2_rsem.txt", expr_piv.to_csv(sep="\t", index=False).encode("utf-8")),
+        (f"{study_id}/meta_fetch.json", (json.dumps(meta_fetch, indent=2, ensure_ascii=False) + "\n").encode("utf-8")),
+    ]
+    try:
+        with tarfile.open(part_path, "w:gz") as tf:
+            for arcname, payload in files_to_pack:
+                info = tarfile.TarInfo(name=arcname)
+                info.size = len(payload)
+                info.mtime = 0
+                tf.addfile(info, io.BytesIO(payload))
+        if expected_sha256:
+            actual = compute_sha256(part_path)
+            if actual.lower() != expected_sha256.lower():
+                raise DataFetchError(
+                    f"SHA-256 mismatch for {dest.name}: expected {expected_sha256}, got {actual}"
+                )
+        os.replace(part_path, dest)
+    except Exception:
+        if part_path.exists():
+            part_path.unlink()
+        raise
+    return dest
 
 
 def download_file_atomic(
@@ -84,7 +242,7 @@ def validate_csv_file(
                 f"SHA-256 mismatch for {path.name}: expected {spec.sha256}, got {actual}"
             )
 
-    if path.suffix.lower() in {".rds", ".xlsx", ".xls"}:
+    if path.suffix.lower() in {".rds", ".xlsx", ".xls", ".gz", ".tgz", ".tar", ".zip"}:
         return []
     if path.suffix.lower() in {".txt", ".tsv"}:
         header_df = pd.read_csv(path, sep="\t", comment="!", nrows=5)
@@ -164,6 +322,7 @@ def fetch_all_data(
         ("ctrp_v2", config.data.files.ctrp_v2, False, False),
         ("gdsc2", config.data.files.gdsc2, False, False),
         ("gdsc1", config.data.files.gdsc1, False, False),
+        ("tcga_sarc_tarball", config.data.files.tcga_sarc_tarball, False, False),
     ]
 
     manifest: dict[str, dict[str, object]] = {}
@@ -180,12 +339,32 @@ def fetch_all_data(
             logger.info("Skipping existing file for '%s': %s", key, dest)
         elif spec.url:
             try:
-                logger.info("Downloading '%s' from %s -> %s", key, spec.url, dest)
-                download_file_atomic(
-                    spec.url,
-                    dest,
-                    expected_sha256=spec.sha256,
-                )
+                if "/api/studies/" in spec.url and dest.name.endswith(".tar.gz"):
+                    from sarcoma_drug_discovery.analyze_patient_cohort import (
+                        get_patient_cohort_required_genes,
+                    )
+
+                    req_genes = get_patient_cohort_required_genes(config)
+                    logger.info(
+                        "Fetching cBioPortal study bundle '%s' (%d genes) from %s -> %s",
+                        key,
+                        len(req_genes),
+                        spec.url,
+                        dest,
+                    )
+                    download_cbioportal_study_tarball(
+                        spec.url,
+                        dest,
+                        req_genes,
+                        expected_sha256=spec.sha256,
+                    )
+                else:
+                    logger.info("Downloading '%s' from %s -> %s", key, spec.url, dest)
+                    download_file_atomic(
+                        spec.url,
+                        dest,
+                        expected_sha256=spec.sha256,
+                    )
             except Exception as exc:
                 msg = _manual_placement_message(
                     key,

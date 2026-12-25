@@ -13,6 +13,7 @@ from sarcoma_drug_discovery.analyze_drugs import run_analyze_drugs
 from sarcoma_drug_discovery.analyze_external_validation import run_analyze_external_validation
 from sarcoma_drug_discovery.analyze_fusions import run_analyze_fusions
 from sarcoma_drug_discovery.analyze_pathways import run_analyze_pathways
+from sarcoma_drug_discovery.analyze_patient_cohort import run_analyze_patient_cohort
 from sarcoma_drug_discovery.analyze_pk import run_analyze_pk
 from sarcoma_drug_discovery.analyze_secondary import run_analyze_secondary
 from sarcoma_drug_discovery.analyze_sensitivity import run_analyze_sensitivity
@@ -37,6 +38,7 @@ ALL_STEPS = (
     "dossiers",
     "sensitivity",
     "external_val",
+    "patient_cohort",
     "report",
 )
 
@@ -93,6 +95,8 @@ def run_pipeline(
             outputs["sensitivity"] = run_analyze_sensitivity(config, base_dir)
         elif step == "external_val":
             outputs["external_val"] = run_analyze_external_validation(config, base_dir)
+        elif step == "patient_cohort":
+            outputs["patient_cohort"] = run_analyze_patient_cohort(config, base_dir)
         elif step == "report":
             outputs["report"] = run_generate_report(
                 config,

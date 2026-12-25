@@ -534,3 +534,82 @@ def test_e2e_with_external_validation_mock_csvs(mock_workspace) -> None:
     assert "独立外部検証サマリー（Phase 3A" in report_text
     meta = json.loads((results / "run_metadata.json").read_text(encoding="utf-8"))
     assert meta["external_val_audit"]["enabled"] is True
+
+
+def test_e2e_with_patient_cohort_mock_tarball(mock_workspace) -> None:
+    import io
+    import tarfile
+
+    import numpy as np
+
+    from sarcoma_drug_discovery.analyze_patient_cohort import get_patient_cohort_required_genes
+
+    root, cfg, _ = mock_workspace
+    raw_dir = root / "data" / "raw"
+    rng = np.random.default_rng(123)
+    genes = get_patient_cohort_required_genes(cfg)
+    pat_rows, smp_rows = [], []
+    expr_cols: dict[str, list[float]] = {}
+    for i in range(40):
+        pid = f"TCGA-E2-{i:04d}"
+        sid = f"{pid}-01"
+        ctd, onco = ("Leiomyosarcoma", "LMS") if i < 20 else ("Dedifferentiated Liposarcoma", "DDLS")
+        t_os = float(np.clip(rng.exponential(30.0), 1.0, 120.0))
+        ev_os = int(rng.binomial(1, 0.7))
+        pat_rows.append(
+            {
+                "PATIENT_ID": pid,
+                "AGE": int(rng.integers(40, 75)),
+                "SEX": "Male" if i % 2 == 0 else "Female",
+                "OS_MONTHS": round(t_os, 2),
+                "OS_STATUS": "1:DECEASED" if ev_os else "0:LIVING",
+                "PFS_MONTHS": round(max(0.5, t_os * 0.7), 2),
+                "PFS_STATUS": "1:PROGRESSION" if ev_os else "0:CENSORED",
+                "SUBTYPE": f"SARC_{onco}",
+            }
+        )
+        smp_rows.append(
+            {
+                "PATIENT_ID": pid,
+                "SAMPLE_ID": sid,
+                "SAMPLE_TYPE": "Primary",
+                "CANCER_TYPE_DETAILED": ctd,
+                "ONCOTREE_CODE": onco,
+            }
+        )
+        expr_cols[sid] = [float(max(1.0, rng.normal(250.0, 60.0))) for _ in genes]
+
+    expr_df = pd.DataFrame(expr_cols)
+    expr_df.insert(0, "Entrez_Gene_Id", np.arange(1, len(genes) + 1))
+    expr_df.insert(0, "Hugo_Symbol", genes)
+
+    tb_path = raw_dir / "mock_tcga_sarc.tar.gz"
+    with tarfile.open(tb_path, "w:gz") as tf:
+        for arcname, df_obj in (
+            ("sarc/data_clinical_patient.txt", pd.DataFrame(pat_rows)),
+            ("sarc/data_clinical_sample.txt", pd.DataFrame(smp_rows)),
+            ("sarc/data_mrna_seq_v2_rsem.txt", expr_df),
+        ):
+            payload = df_obj.to_csv(sep="\t", index=False).encode("utf-8")
+            info = tarfile.TarInfo(name=arcname)
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+
+    cfg.data.files.tcga_sarc_tarball.filename = "mock_tcga_sarc.tar.gz"
+    run_pipeline(cfg, root, steps=("preprocess", "patient_cohort", "report"))
+
+    results = root / "results"
+    for fname in (
+        "patient_tcga_sarc_pathway_scores.csv",
+        "patient_tcga_sarc_survival.csv",
+        "patient_tcga_sarc_tme_correlations.csv",
+        "patient_tcga_sarc_summary.png",
+    ):
+        p = results / fname
+        assert p.exists() and p.stat().st_size > 0
+
+    report_text = (results / "report.md").read_text(encoding="utf-8")
+    assert "実患者コホート照合サマリー（Phase 3B" in report_text
+    meta = json.loads((results / "run_metadata.json").read_text(encoding="utf-8"))
+    assert meta["patient_cohort_audit"]["source_present"] is True
+    assert "tcga_sarc_tarball" in meta["input_hashes"]

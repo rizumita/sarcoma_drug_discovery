@@ -68,7 +68,7 @@ uv run sarcoma-pipeline --config config.yaml --steps preprocess targets drugs re
 uv run sarcoma-pipeline --config config.yaml --steps fetch --force-fetch
 ```
 
-利用可能な `--steps`: `fetch`, `preprocess`, `targets`, `drugs`, `secondary`, `biomarkers`, `pk`, `confounders`, `fusions`, `pathways`, `dossiers`, `sensitivity`, `external_val`, `report`
+利用可能な `--steps`: `fetch`, `preprocess`, `targets`, `drugs`, `secondary`, `biomarkers`, `pk`, `confounders`, `fusions`, `pathways`, `dossiers`, `sensitivity`, `external_val`, `patient_cohort`, `report`
 
 （任意）臨床到達濃度（`unbound Cmax`）参照テーブルは Liston & Davis (*Clin Cancer Res* 2017, `PMC5511563`) + FDA 添付文書補完から生成できます：
 
@@ -96,6 +96,7 @@ uv run pytest -v
 - `dossiers/index.md`, `dossiers/dossier_{slug}.md`, `dossiers/dossier_{slug}.png`: 上位候補の臨床1ページ視覚ドシエ（`dossiers` 実行時）
 - `sensitivity_primary_secondary_overlap.csv`, `sensitivity_slfn11_stratified.csv`, `sensitivity_gpx4_ewing_excluded.csv`, `sensitivity_osteosarcoma_qc_excluded.csv`: Primary–Secondary 重複、`SLFN11` サブタイプ層別/調整、`GPX4`/セレノシステイン Ewing 除外感度分析（95% CI・HC3・パネルBH-FDR）、骨肉腫 QC 不一致株除外感度分析（`sensitivity` 実行時）
 - `external_ctrp_gpx4_validation.csv`, `external_gdsc_drug_validation.csv`, `external_cell_line_overlap.csv`, `external_validation_summary.png`: Phase 3A 独立外部検証 — CTRP v2 直接 `GPX4` 阻害剤・GDSC1/GDSC2 検証および PRISM 非重複独立株分離（`external_val` 実行時）
+- `patient_tcga_sarc_pathway_scores.csv`, `patient_tcga_sarc_survival.csv`, `patient_tcga_sarc_tme_correlations.csv`, `patient_tcga_sarc_summary.png`: Phase 3B 実患者コホート照合 — TCGA-SARC（成人軟部肉腫）のサブタイプ横断発現、OS/PFS 生存解析（KM・多変量 Cox・比例ハザード検証）、TME/増殖相関（`patient_cohort` 実行時；ユーイング肉腫・横紋筋肉腫・骨肉腫は対象外）
 - `report.md`: 臨床共有向けサマリーレポート（ポジティブコントロール確認・限界・引用情報含む）
 - `run_metadata.json`: 実行日時、`config.yaml` スナップショット、入力 SHA-256、除外件数、バージョン情報
 
@@ -113,6 +114,7 @@ uv run pytest -v
 - **外部公開データセット（元データの利用規約に従います）**:
   - **DepMap Public 24Q4**（Tsherniak et al., *Cell* 2017; Meyers et al., *Nature Genetics* 2017; Dempster et al., *Genome Biology* 2021）
   - **PRISM Repurposing Public 24Q2 / Secondary 19Q4**（Corsello et al., *Nature Cancer* 2020）
+  - **TCGA-SARC PanCancer Atlas 2018**（cBioPortal REST API `sarc_tcga_pan_can_atlas_2018`、Cancer Genome Atlas Research Network, *Cell* 2017）
   - **臨床 PK 参照値**: Liston & Davis (*Clin Cancer Res* 2017, `PMC5511563`) および FDA 添付文書・臨床薬理レビュー
   - **KEGG DRUG REST API**（`sarcoma-build-pmda-ref` / `enable_kegg_api`、既定 `false`）: 学術利用（非商用）限定ライセンス。生成物・再配布時は元データの利用規約を確認してください。
 - **解析結果の1ページ概要**: [docs/executive_summary_ja.md](docs/executive_summary_ja.md)

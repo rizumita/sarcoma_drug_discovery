@@ -64,6 +64,7 @@ class DataFilesConfig(BaseModel):
     ctrp_v2: FileSpec = Field(default_factory=FileSpec)
     gdsc2: FileSpec = Field(default_factory=FileSpec)
     gdsc1: FileSpec = Field(default_factory=FileSpec)
+    tcga_sarc_tarball: FileSpec = Field(default_factory=FileSpec)
 
 
 class DataConfig(BaseModel):
@@ -338,6 +339,16 @@ class ExternalValidationStatsConfig(BaseModel):
     )
 
 
+class PatientCohortStatsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    min_samples_subtype: int = Field(default=5, ge=2)
+    min_events_survival: int = Field(default=10, ge=3)
+    min_corr_samples: int = Field(default=20, ge=5)
+    endpoints: list[str] = Field(default_factory=lambda: ["OS", "PFS"])
+
+
 class StatisticsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -356,6 +367,9 @@ class StatisticsConfig(BaseModel):
     pathways: PathwayStatsConfig = Field(default_factory=PathwayStatsConfig)
     external_validation: ExternalValidationStatsConfig = Field(
         default_factory=ExternalValidationStatsConfig
+    )
+    patient_cohort: PatientCohortStatsConfig = Field(
+        default_factory=PatientCohortStatsConfig
     )
 
 
