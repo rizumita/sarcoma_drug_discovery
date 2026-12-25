@@ -1,4 +1,4 @@
-# Sarcoma Drug Discovery Pipeline (Clinical Priority Edition — Phase 1 + Phase 2)
+# Sarcoma Drug Discovery Pipeline (Clinical Priority Edition — Phase 1–3)
 
 > [!IMPORTANT]
 > **重要な位置づけ・免責（Research Use Only / Disclaimer）**

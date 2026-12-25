@@ -6,11 +6,11 @@
 
 | 項目 | 内容 |
 | :--- | :--- |
-| **データ基盤** | DepMap Public 24Q4（CRISPR / 発現 / 変異・CN / 融合遺伝子）、PRISM Repurposing Public 24Q2（6,533化合物）、PRISM Secondary 19Q4（8点用量反応曲線）、臨床遊離 `Cmax`（Liston & Davis *Clin Cancer Res* 2017 `PMC5511563` + FDA 添付文書）、PMDA/FDA 承認情報 |
-| **コホート** | 患者重複除去後 — **CRISPR**: 肉腫 `n = 82` vs 非肉腫固形がん `n = 898` ／ **PRISM**: 肉腫 `n = 51` vs 対照 `n = 713` |
-| **統計・交絡管理** | Welch の t 検定 + BH-FDR（補助 MWU）、培養形態（`GrowthPattern`）・発現ベース増殖スコア・年齢層・性別を調整した **HC3 ロバスト OLS**、mRNA 発現検証、遺伝子/発現バイオマーカー層別化 |
-| **ソフトウェア品質** | Python 完全再現可能パイプライン（`pytest` 自動テスト **90 件通過**、MIT License） |
-| **リポジトリ** | `https://github.com/rizumita/sarcoma_drug_discovery`（公開設定後アクセス可） |
+| **データ基盤** | DepMap Public 24Q4（CRISPR / 発現 / 変異・CN / 融合遺伝子）、PRISM Repurposing Public 24Q2（6,533化合物）、PRISM Secondary 19Q4（8点用量反応曲線）、**CTRP v2**（ORCESTRA / Zenodo `3905470`）、**GDSC1/GDSC2**（Release 8.5）、**TCGA-SARC PanCancer Atlas 2018**（cBioPortal REST API、`n = 251` 成人軟部肉腫）、臨床遊離 `Cmax`（Liston & Davis *Clin Cancer Res* 2017 `PMC5511563` + FDA 添付文書）、PMDA/FDA 承認情報 |
+| **コホート** | 患者重複除去後 — **CRISPR**: 肉腫 `n = 82` vs 非肉腫固形がん `n = 898` ／ **PRISM**: 肉腫 `n = 51` vs 対照 `n = 713` ／ **CTRP v2**: 肉腫 `n = 29`（非PRISM独立 `n = 5`） ／ **GDSC2**: 肉腫 `n = 56`（非PRISM独立 `n = 31`） ／ **TCGA-SARC**: 成人軟部肉腫 `n = 251`（Desmoid 2例除外） |
+| **統計・交絡管理** | Welch の t 検定 + BH-FDR（補助 MWU）、培養形態（`GrowthPattern`）・発現ベース増殖スコア・年齢層・性別を調整した **HC3 ロバスト OLS**、mRNA 発現検証、遺伝子/発現バイオマーカー層別化、多変量 Cox PH（年齢・性別・サブタイプ＋TME調整、Schoenfeld 比例ハザード検証） |
+| **ソフトウェア品質** | Python 完全再現可能パイプライン（`pytest` 自動テスト **106 件通過**、MIT License） |
+| **リポジトリ** | `https://github.com/rizumita/sarcoma_drug_discovery`（公開済み） |
 
 ## 2. 妥当性確認（陽性対照の再現と Secondary 検証基準の厳密区分）
 
@@ -57,12 +57,36 @@
 - `TRILACICLIB`（Phase 2）: `RB1 intact` 群で高感受性（奏効群平均 `-1.13`, 内 FDR `6.71e-4`, 全体 FDR `0.016`, サブタイプ補正 `p = 0.005`; Secondary IC50 未測定のためウェット測定が先決）。
 - `VORELOXIN`（Phase 3）: `SLFN11 ρ = -0.69`（内 FDR `0.039`, 全体 FDR `0.230`, サブタイプ補正 `p = 0.466`）, `IC50 = 0.53 µM`, `PK = 0.95x`（Borderline; 増殖・サブタイプ交絡に留意）。
 
-## 4. 細胞株 QC 所見と骨肉腫感度分析
+## 4. 独立外部検証（Phase 3A: CTRP v2 & GDSC1/GDSC2）
+
+- **厳密な PRISM 独立性定義**: 患者重複除去**前**の PRISM 測定済み `ModelID`（`n = 919`）に加え、同一 `PatientID` を共有する生物学的兄弟株（`n = 1,015`；`RH-41`↔`Rh4`、`SJRH-30`↔`RH-30`、`MC-IXC`↔`SK-N-MC`）もすべて重複側に分類し、独立群への混入を防止（再現出力: `results/external_cell_line_overlap.csv`）。
+- **CTRP v2 直接 `GPX4` 阻害剤・フェロトーシス誘導剤**（`results/external_ctrp_gpx4_validation.csv`；`RSL3`, `ML210`, `ML162` は PRISM 24Q2 に非収載のため化合物レベルで独立）:
+  - `RSL3`: Pan-Sarcoma `n = 26`, AUC差 `-0.142` `[-0.212, -0.072]`, `Welch p = 2.84e-4`, `パネルFDR = 0.0020`, `HC3全補正 p = 0.0323`。Ewing 除外（`n = 21`）でも `-0.126` `[-0.209, -0.043]`, `Welch p = 0.0047`, `パネルFDR = 0.0190`。同一患者除外の非 PRISM 独立群（`n = 5`）では方向一致 `-0.078` `[-0.352, +0.196]`, `p = 0.475`（少数検出力限界）。
+  - `ML210`: Pan `n = 23`, `-0.129`, `Welch p = 0.0014`, `パネルFDR = 0.0027`／Ewing 除外 `n = 19`, `-0.115`, `p = 0.0084`, `FDR = 0.0190`（非 PRISM 独立 `n = 4`, `-0.074`, `p = 0.330`）。
+  - `ML162`: Pan `n = 25`, `-0.094`, `Welch p = 7.40e-4`, `パネルFDR = 0.0020`／Ewing 除外 `n = 20`, `-0.078`, `p = 0.0089`, `FDR = 0.0190`（非 PRISM 独立 `n = 4`, `-0.060`, `p = 0.332`）。
+  - `ERASTIN`: Pan `n = 25`, `-0.097`, `Welch p = 0.0020`, `パネルFDR = 0.0027`／**非 PRISM 独立群（`n = 5`）でも `-0.103` `[-0.172, -0.034]`, `Welch p = 0.0132`, `パネルFDR = 0.0528`**。
+  - `FLUVASTATIN`: Pan 非有意（`-0.033`, `p = 0.145`）、非 PRISM 独立群（`n = 5`）でも再現せず（`+0.068`）。
+- **GDSC2 / GDSC1 Ewing 肉腫 厳密非 PRISM 独立株（`n = 14–16`；`results/external_gdsc_drug_validation.csv`）**:
+  - **GDSC2 全 5 剤が独立株群で再現**: `TALAZOPARIB`（`n = 16`, AUC差 `-0.365` `[-0.503, -0.228]`, `Welch p = 4.25e-5`, `FDR = 1.21e-4`, `IC50 = 0.26 µM`, `129x` 選択性）、`TOPOTECAN`（`n = 14`, `-0.213`, `p = 4.77e-4`, `IC50 = 0.15 µM`）、`METHOTREXATE`（`n = 14`, `-0.222`, `p = 2.79e-3`, `IC50 = 0.058 µM`）、`NIRAPARIB`（`n = 15`, `-0.134`, `p = 1.21e-4`, `IC50 = 5.28 µM`）、`OLAPARIB`（`n = 16`, `-0.115`, `p = 4.84e-5`, `IC50 = 8.15 µM`）。
+  - **GDSC1 でも再現**: `TALAZOPARIB`（`n = 15`, `-0.378`, `p = 8.73e-4`, `0.12 µM`）、`OLAPARIB`（`-0.102`, `p = 1.89e-4`）、`METHOTREXATE`（`-0.091`, `p = 2.29e-3`）。
+- **非収載の明記**: `TRIFLURIDINE`・`MELPHALAN`・`VORELOXIN`・`TRILACICLIB` は CTRP v2 / GDSC1 / GDSC2 いずれにも非収載であり、引き続き独立細胞株・ウェット検証が必要。
+
+## 5. 実患者コホート照合（Phase 3B: TCGA-SARC PanCancer Atlas, `n = 251`）
+
+- **対象コホートと非カバー領域**: 成人軟部肉腫 `251` 例（非肉腫 `Desmoid/Aggressive Fibromatosis` 2例除外；`LMS = 99, DDLPS = 58, UPS = 50, MFS = 25, SS = 10, MPNST = 9`；OS イベント `96/251`、PFS `136/251`）。**ユーイング肉腫・横紋筋肉腫・骨肉腫は含まれない**。
+- **細胞株整合性（94 遺伝子・厳密組織型一致＋患者重複除去）**: DepMap 細胞株とのサブタイプ中央値発現相関は `LMS ρ = 0.764`（`n = 13`）、`UPS ρ = 0.660`（`n = 7`）、`SS ρ = 0.633`（`n = 6`）、`DDLPS ρ = 0.594`（`n = 4`；WDLPS・詳細不明脂肪肉腫を除外して改善）、`MFS ρ = 0.593`（`n = 2`）、`MPNST ρ = 0.561`（`n = 8`；重複 1 株除去）（すべて `p < 4.1e-9`）。
+- **陽性対照生存解析（年齢・性別・サブタイプ調整 Cox PH）**: `proliferation_score` が OS（`HR = 1.44` `[1.12, 1.85]`, `p = 0.0046`）・PFS（`HR = 1.43` `[1.17, 1.76]`, `p = 5.55e-4`, `FDR = 0.0061`）の予後不良因子、免疫系スコア群が OS 予後良好因子（`HR = 0.65–0.68`, `FDR = 0.0019–0.0052`）。
+- **サブタイプ発現差と誠実な陰性結果（予後非関連・バルク純度交絡）**:
+  - 主要 11 シグネチャすべてでサブタイプ間有意差あり（`KW FDR = 2.07e-12–0.0144`；`selenocysteine_biosynthesis` は SS/MFS/UPS で高く DDLPS/LMS で低い一方、`gpx4_ferroptosis_defense` は MFS/UPS で高く SS で低い）。
+  - 一方、バルク腫瘍 RNA-seq において `seleno_core`（OS `adj HR = 1.00`, `p = 0.991`）・`GPX4`（OS `adj HR = 0.86`, `p = 0.229`）・`selenocysteine_biosynthesis`（OS `adj HR = 1.06`, `p = 0.635`）は**独立した予後因子ではなかった**。
+  - `gpx4_ferroptosis_defense`・`GPX4` はサブタイプ調整後も免疫/マクロファージ浸潤と正相関（`β = 0.34–0.41`）、`mesenchymal_emt` は間質/CAF と強相関（`β = 0.64`）しており、**バルク組織の腫瘍純度交絡**に留意が必要（腫瘍グレード列は本データセットに未収録のため未調整）。
+
+## 6. 細胞株 QC 所見と骨肉腫感度分析
 
 - DepMap Public 24Q4 の `Model.csv` で `Osteosarcoma` と分類されている **`ACH-001275`（`OSA 1777`, `CVCL_ZV94`）** に、滑膜肉腫特有の **`SS18--SSX2`**（`FFPM = 8.7436`）が検出され、CRISPR 依存性でも滑膜肉腫型（`SS18 = -0.290` vs 他 OS 中央値 `+0.212`、`BRD9 = -0.670` vs `+0.135`、`SMARCA4 = -0.691` vs `-0.006`）を示し、Cellosaurus の `SYO-1` コンタミ報告と一致。
 - **`ACH-001275` 除外骨肉腫感度分析（`n = 17 → 16`；再現出力: `results/sensitivity_osteosarcoma_qc_excluded.csv`）**: 除外により滑膜肉腫様の下振れ（`SS18`: `+0.137 → +0.164`, `BRD9`: `+0.121 → +0.170`, `SMARCA4`: `-0.047 → -0.007`）が解消される一方、骨肉腫の `PSTK`（`-0.802, Welch p = 3.15e-4, パネルFDR = 9.46e-4`）・`FXN`（`-1.033, Welch p = 1.67e-4, パネルFDR = 7.53e-4`）依存性は頑健に維持された（`GPX4*` は平均 `-1.028` 不変, `Welch p = 0.047 → 0.061, パネルFDR = 0.092`；BH-FDR は対象 9 遺伝子パネル内）。
 
-## 5. 主な限界・今後の課題・再現方法
+## 7. 主な限界・今後の課題・再現方法
 
-- **主な限界**: 対照群は非肉腫固形がん細胞株（**正常臓器毒性は未評価**）。肝 CYP 代謝プロドラッグ（イホスファミド等）の偽陰性。免疫・腫瘍微小環境・併用療法は対象外。臨床 PK 評価はピーク遊離 `Cmax` ベース。Primary–Secondary の細胞株重複が大きいため、**独立データセット・患者由来モデル（NCC 肉腫株パネル・PDX 等）での検証が必須**。一部薬剤で ChEMBL 自動照合上の FDA 欄が `unchecked` のため、臨床研究計画時は最新の FDA/PMDA 添付文書で最終確認が必要。
-- **再現コマンド**: `uv sync && uv run sarcoma-pipeline --config config.yaml`（感度分析のみ再実行する場合は `--steps sensitivity report`；4 つの `results/sensitivity_*.csv` を出力。詳細は `README.md` を参照；`KEGG DRUG API` 機能は学術・非商用限定のため既定で無効）。
+- **主な限界**: 対照群は非肉腫固形がん細胞株（**正常臓器毒性は未評価**）。肝 CYP 代謝プロドラッグ（イホスファミド等）の偽陰性。免疫・腫瘍微小環境・併用療法は対象外。臨床 PK 評価はピーク遊離 `Cmax` ベース。CTRP v2 の厳密非 PRISM 独立群（`n = 4–5`）は検出力が限定的であり、PRISM/CTRP/GDSC のいずれにも非収載の `TRIFLURIDINE` 等はウェット検証が必須。TCGA-SARC は成人軟部肉腫のみのバルク RNA-seq（小児・AYA 肉腫非対象、腫瘍純度交絡あり）。一部薬剤で ChEMBL 自動照合上の FDA 欄が `unchecked` のため、臨床研究計画時は最新の FDA/PMDA 添付文書で最終確認が必要。
+- **再現コマンド**: `uv sync && uv run sarcoma-pipeline --config config.yaml`（個別実行例: `--steps sensitivity report`、`--steps external_val report`、`--steps patient_cohort report`。詳細は `README.md` を参照；`KEGG DRUG API` 機能は学術・非商用限定のため既定で無効）。
