@@ -1,0 +1,23 @@
+{
+  "title": "Sarcoma Drug Discovery Pipeline (v0.2.0): Integrative Multi-Omics Target, Repurposing, Safety Window, and scRNA-seq Analysis",
+  "upload_type": "software",
+  "description": "Reproducible computational research pipeline integrating DepMap, PRISM, CTRP v2, GDSC1/GDSC2, TCGA-SARC, TARGET-OS, GTEx v10, Human Protein Atlas, and public sarcoma scRNA-seq datasets (GSE131309, GSE152048). Includes JA/EN executive summaries and wet-lab validation protocols. Research Use Only; no patient or clinical raw data included.",
+  "creators": [
+    {
+      "name": "Izumita, Ryoichi"
+    }
+  ],
+  "license": "mit",
+  "keywords": [
+    "sarcoma",
+    "drug-repurposing",
+    "depmap",
+    "prism",
+    "ferroptosis",
+    "gpx4",
+    "scrna-seq",
+    "surfaceome",
+    "therapeutic-window"
+  ],
+  "access_right": "open"
+}

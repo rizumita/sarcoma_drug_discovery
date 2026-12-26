@@ -1,0 +1,28 @@
+cff-version: 1.2.0
+title: "Sarcoma Drug Discovery Pipeline: Integrative Multi-Omics Target, Repurposing, Safety Window, and scRNA-seq Analysis"
+message: "If you use this software or workflow in academic research, please cite it using the metadata below."
+type: software
+authors:
+  - family-names: Izumita
+    given-names: Ryoichi
+version: "0.2.0"
+date-released: "2026-12-26"
+license: MIT
+repository-code: "https://github.com/rizumita/sarcoma_drug_discovery"
+url: "https://github.com/rizumita/sarcoma_drug_discovery"
+keywords:
+  - sarcoma
+  - drug repurposing
+  - DepMap
+  - PRISM
+  - ferroptosis
+  - GPX4
+  - scRNA-seq
+  - surfaceome
+  - therapeutic window
+abstract: >-
+  Reproducible computational hypothesis-generation pipeline integrating DepMap Public 24Q4,
+  PRISM Repurposing 24Q2/19Q4, CTRP v2, GDSC1/GDSC2, TCGA-SARC, TARGET-OS, GTEx v10,
+  Human Protein Atlas, and public sarcoma scRNA-seq datasets (GSE131309, GSE152048) to
+  identify sarcoma vulnerabilities, repurposing candidates, normal-organ safety windows,
+  and compartment-resolved cell-surface targets. Research Use Only.

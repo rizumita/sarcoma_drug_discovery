@@ -14,7 +14,7 @@ DepMap および PRISM 公開オミクスデータセットを用い、ヒト肉
 1. **肉腫特異的治療標的遺伝子（脆弱性）**: 非肉腫固形がんに対する選択性が高く、共通必須遺伝子を除外した CRISPR Chronos 依存遺伝子。
 2. **ドラッグ・リポジショニング候補（承認済み既存薬最優先）**: FDA / 日本（PMDA）承認済みかつ撤退薬（`Withdrawn`）を除外した既存薬を中心に、標的裏付け（`target_match` + MoA 方向性）と臨床転用区分（国内承認済み適応外 / FDA承認・国内未承認 / 既知標準薬）で優先順位付け。
 
-実データ解析の統合サマリーは [docs/executive_summary_ja.md](docs/executive_summary_ja.md)（日本語）/ [docs/executive_summary_en.md](docs/executive_summary_en.md)（English）、設計・仕様の詳細は [docs/sarcoma_drug_discovery_spec.md](docs/sarcoma_drug_discovery_spec.md) を参照してください。
+実データ解析の統合サマリーは [docs/executive_summary_ja.md](docs/executive_summary_ja.md)（日本語）/ [docs/executive_summary_en.md](docs/executive_summary_en.md)（English）、前臨床ウェット検証プロトコル案は [docs/wet_lab_validation_protocol_ja.md](docs/wet_lab_validation_protocol_ja.md) / [docs/wet_lab_validation_protocol_en.md](docs/wet_lab_validation_protocol_en.md)、引用情報は [CITATION.cff](CITATION.cff)、設計・仕様の詳細は [docs/sarcoma_drug_discovery_spec.md](docs/sarcoma_drug_discovery_spec.md) を参照してください。
 
 ## 関連4リポジトリ・ポートフォリオ
 
@@ -23,7 +23,7 @@ DepMap および PRISM 公開オミクスデータセットを用い、ヒト肉
 | **`sarcoma_drug_discovery`**（本リポジトリ） | 肉腫標的・承認済み既存薬探索、外部検証、実患者照合、正常臓器安全性・ADC/CAR-T 一次探索、scRNA-seq 悪性/TME 分離 | Phase 1–3A/3B、Tracks A/C、Pillar 1、`scrna_dissection` | 140 | MIT |
 | **`sarcoma_rna_classifier`** | 290 遺伝子・サンプル内正規化による RNA サブタイプ分類 & OOD 検出 | 内部 CV、DepMap 転移、NCBI GEO 4 コホートゼロショット外部検証 | 17 | MIT |
 | **`sarcoma_qsp_simulator`** | 臨床 PK/PD 腫瘍増殖（Pillar 2）・5 状態フェロトーシス ODE（Pillar 3）・第 II 相設計参照 | 10 剤 PTA、Bliss/Loewe 参照併用、5 分割 OOF 較正、Simon 2-stage | 28 | MIT |
-| **`cancer_screen_qc`** (`v0.1.0`) | 汎がん細胞株・薬剤スクリーンの自動 QC 監査 CLI | 系統×融合/曲線 QC 監査、コミュニティ共有ドラフト 2 本（手動レビュー前提） | 35 | MIT |
+| **`cancer_screen_qc`** (`v0.1.1`) | 汎がん細胞株・薬剤スクリーンの自動 QC 監査 CLI | 系統×融合/曲線 QC 監査、コミュニティ共有ドラフト 2 本（手動レビュー前提） | 35 | MIT |
 
 ## セットアップ
 

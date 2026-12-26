@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sarcoma-drug-discovery"
-version = "0.1.0"
+version = "0.2.0"
 description = "DepMap & PRISM pipeline for sarcoma-specific therapeutic targets and clinical-priority drug repurposing"
 readme = "README.md"
 license = { text = "MIT" }
