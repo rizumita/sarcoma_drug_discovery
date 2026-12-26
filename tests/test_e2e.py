@@ -749,6 +749,7 @@ def test_e2e_with_sl_resistance_and_pediatric_cohort_mock_tarball(mock_workspace
 
 def test_e2e_with_therapeutic_window_mock_inputs(mock_workspace) -> None:
     import gzip
+    import numpy as np
     import io
     import tarfile
     import zipfile
@@ -957,3 +958,79 @@ def test_e2e_with_therapeutic_window_mock_inputs(mock_workspace) -> None:
         "target_os_surfaceome_tarball",
     ):
         assert k in meta["input_hashes"]
+
+
+def test_e2e_with_scrna_dissection_mock_inputs(mock_workspace) -> None:
+    """E2E test for Item 3 scRNA-seq dissection step + report + metadata wiring."""
+    import gzip
+    import numpy as np
+
+    root, cfg, _ = mock_workspace
+    scrna_dir = root / "data" / "raw" / "scrna"
+    scrna_dir.mkdir(parents=True, exist_ok=True)
+    results = root / "results"
+    proc_dir = root / "data" / "processed"
+
+    # Build minimal GSE131309 Smart-seq2 mock (3 patients x 6 Malignant & 6 Macrophage & 6 CAF)
+    rows = []
+    cell_cols = []
+    for sp in ("SyS1", "SyS2", "SyS3"):
+        for ct, n_c in (("Malignant", 10), ("Macrophage", 10), ("Fibroblast", 10)):
+            for i in range(n_c):
+                cid = f"{sp}_{ct}_{i}"
+                cell_cols.append(cid)
+                rows.append((cid, sp, ct))
+    ann_df = pd.DataFrame(rows, columns=["title", "characteristics: sample", "characteristics: cell.type"])
+    ann_df.to_csv(
+        scrna_dir / "GSM3770931_SyS.tumors_cell.annotations.csv.gz",
+        index=False,
+        compression="gzip",
+    )
+    lines = ["," + ",".join(cell_cols)]
+    gene_profiles = {
+        "GPX4": [40 if "_Malignant_" in c else 38 for c in cell_cols],
+        "ADAM12": [4 if "_Malignant_" in c else (35 if "_Fibroblast_" in c else 1) for c in cell_cols],
+        "PRAME": [30 if "_Malignant_" in c else 1 for c in cell_cols],
+        "GAPDH": [100] * len(cell_cols),
+    }
+    for g, vals in gene_profiles.items():
+        lines.append(g + "," + ",".join(str(v) for v in vals))
+    with gzip.open(scrna_dir / "GSM3770931_SyS.tumors_counts.csv.gz", "wt", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+    cfg.statistics.scrna_dissection.enabled = True
+    cfg.statistics.scrna_dissection.gse152048_samples = []
+    run_pipeline(cfg, root, steps=("preprocess", "scrna_dissection", "report"))
+
+    for fname in (
+        "scrna_compartment_expression.csv",
+        "scrna_target_origin_audit.csv",
+        "scrna_tme_domain_shift.csv",
+        "scrna_dissection_summary.png",
+    ):
+        p = results / fname
+        assert p.exists() and p.stat().st_size > 0
+    assert (proc_dir / "scrna_dissection_audit.json").exists()
+
+    audit = json.loads(
+        (proc_dir / "scrna_dissection_audit.json").read_text(encoding="utf-8"),
+        parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"Non-RFC8259 token: {c}")),
+    )
+    assert audit["research_use_only"] is True
+    assert audit["no_cell_level_pseudoreplication"] is True
+    assert audit["cohorts"]["GSE131309_SS_SmartSeq2"]["annotation_source"] == "author_annotated"
+
+    orig_df = pd.read_csv(results / "scrna_target_origin_audit.csv")
+    assert not orig_df.empty
+    assert (orig_df["n_patients_paired"] == 3).all()
+    assert not np.isinf(orig_df.select_dtypes(include=[np.number]).to_numpy()).any()
+
+    report_text = (results / "report.md").read_text(encoding="utf-8")
+    assert "単一細胞 RNA-seq（scRNA-seq）による悪性細胞 vs 微小環境（TME）分離" in report_text
+    assert "author_annotated" in report_text
+    assert "marker_inferred" in report_text
+
+    meta = json.loads((results / "run_metadata.json").read_text(encoding="utf-8"))
+    assert meta["scrna_dissection_audit"]["research_use_only"] is True
+    assert meta["generated_files"]["scrna_dissection_summary"] == "scrna_dissection_summary.png"
+    assert "scrna_gse131309_ss2_counts" in meta["input_hashes"]

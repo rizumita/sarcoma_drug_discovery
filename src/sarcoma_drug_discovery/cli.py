@@ -16,6 +16,7 @@ from sarcoma_drug_discovery.analyze_pathways import run_analyze_pathways
 from sarcoma_drug_discovery.analyze_patient_cohort import run_analyze_patient_cohort
 from sarcoma_drug_discovery.analyze_pediatric_cohort import run_analyze_pediatric_cohort
 from sarcoma_drug_discovery.analyze_pk import run_analyze_pk
+from sarcoma_drug_discovery.analyze_scrna_dissection import run_analyze_scrna_dissection
 from sarcoma_drug_discovery.analyze_secondary import run_analyze_secondary
 from sarcoma_drug_discovery.analyze_sensitivity import run_analyze_sensitivity
 from sarcoma_drug_discovery.analyze_synthetic_lethality import run_analyze_synthetic_lethality
@@ -45,6 +46,7 @@ ALL_STEPS = (
     "sl_resistance",
     "pediatric_cohort",
     "therapeutic_window",
+    "scrna_dissection",
     "report",
 )
 
@@ -116,6 +118,11 @@ def run_pipeline(
                 )
             else:
                 outputs["therapeutic_window"] = {"enabled": False, "skipped": True}
+        elif step == "scrna_dissection":
+            if config.statistics.scrna_dissection.enabled:
+                outputs["scrna_dissection"] = run_analyze_scrna_dissection(config, base_dir)
+            else:
+                outputs["scrna_dissection"] = {"enabled": False, "skipped": True}
         elif step == "report":
             outputs["report"] = run_generate_report(
                 config,

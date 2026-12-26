@@ -375,6 +375,26 @@ statistics:
   therapeutic_window:
     enabled: true
     fetch_missing_cbioportal: false
+  scrna_dissection:
+    enabled: true
+    raw_dir: "data/raw/scrna"
+    gse131309_ss2_annotations: "GSM3770931_SyS.tumors_cell.annotations.csv.gz"
+    gse131309_ss2_counts: "GSM3770931_SyS.tumors_counts.csv.gz"
+    gse131309_10x_annotations: "GSM3770932_SyS.tumors10x_cell.annotations.csv.gz"
+    gse131309_10x_counts: "GSM3770932_SyS.tumors10x_counts.csv.gz"
+    gse152048_samples:
+      - "BC2"
+      - "BC3"
+      - "BC16"
+      - "BC21"
+    min_cells_per_group: 5
+    min_tme_strip_cells: 10
+    os_min_genes_per_cell: 200
+    os_min_counts_per_cell: 200
+    classifier_panel_yaml: "data/raw/scrna/classifier_ref/sarcoma_gene_panel.yaml"
+    tcga_sarc_panel_tarball: "data/raw/scrna/classifier_ref/sarc_tcga_pan_can_atlas_2018.tar.gz"
+    target_os_panel_tarball: "data/raw/scrna/classifier_ref/os_target_gdc.tar.gz"
+    classifier_c_reg: 0.1
 
 approval:
   reference_csv: "data/reference/pmda_approved.csv"

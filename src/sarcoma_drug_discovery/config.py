@@ -405,6 +405,28 @@ class TherapeuticWindowConfig(BaseModel):
     fetch_missing_cbioportal: bool = False
 
 
+class ScrnaDissectionConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    raw_dir: str = "data/raw/scrna"
+    gse131309_ss2_annotations: str = "GSM3770931_SyS.tumors_cell.annotations.csv.gz"
+    gse131309_ss2_counts: str = "GSM3770931_SyS.tumors_counts.csv.gz"
+    gse131309_10x_annotations: str = "GSM3770932_SyS.tumors10x_cell.annotations.csv.gz"
+    gse131309_10x_counts: str = "GSM3770932_SyS.tumors10x_counts.csv.gz"
+    gse152048_samples: list[str] = Field(
+        default_factory=lambda: ["BC2", "BC3", "BC16", "BC21"]
+    )
+    min_cells_per_group: int = Field(default=5, ge=1)
+    min_tme_strip_cells: int = Field(default=10, ge=1)
+    os_min_genes_per_cell: int = Field(default=200, ge=1)
+    os_min_counts_per_cell: int = Field(default=200, ge=1)
+    classifier_panel_yaml: str = "data/raw/scrna/classifier_ref/sarcoma_gene_panel.yaml"
+    tcga_sarc_panel_tarball: str = "data/raw/scrna/classifier_ref/sarc_tcga_pan_can_atlas_2018.tar.gz"
+    target_os_panel_tarball: str = "data/raw/scrna/classifier_ref/os_target_gdc.tar.gz"
+    classifier_c_reg: float = Field(default=0.1, gt=0.0)
+
+
 class StatisticsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -435,6 +457,9 @@ class StatisticsConfig(BaseModel):
     )
     therapeutic_window: TherapeuticWindowConfig = Field(
         default_factory=TherapeuticWindowConfig
+    )
+    scrna_dissection: ScrnaDissectionConfig = Field(
+        default_factory=ScrnaDissectionConfig
     )
 
 

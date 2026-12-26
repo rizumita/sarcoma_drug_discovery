@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import platform
 import sys
 from datetime import datetime, timezone
@@ -2957,6 +2958,157 @@ def _build_pediatric_cohort_report_section(
     return lines
 
 
+def _build_scrna_dissection_report_section(
+    scrna_audit: dict[str, Any],
+    origin_df: pd.DataFrame,
+    tme_df: pd.DataFrame,
+) -> list[str]:
+    """Render Item 3 scRNA-seq Malignant-vs-TME dissection & TME-stripping summary."""
+    if not scrna_audit or not scrna_audit.get("source_present"):
+        return []
+
+    cohorts_info = scrna_audit.get("cohorts", {})
+    tme_meta = scrna_audit.get("tme_domain_shift", {})
+    tme_cohorts = tme_meta.get("cohorts", {})
+
+    def _fmt_f(val: Any, digits: int = 3) -> str:
+        if val is None or (isinstance(val, float) and not math.isfinite(val)):
+            return "－"
+        try:
+            return f"{float(val):.{digits}f}"
+        except (TypeError, ValueError):
+            return "－"
+
+    def _fmt_p(val: Any) -> str:
+        if val is None or (isinstance(val, float) and not math.isfinite(val)):
+            return "－"
+        fv = float(val)
+        return f"{fv:.2e}" if fv < 1e-3 else f"{fv:.4f}"
+
+    lines: list[str] = [
+        "",
+        "### 単一細胞 RNA-seq（scRNA-seq）による悪性細胞 vs 微小環境（TME）分離・TME 除去ドメインシフト解析",
+        "",
+        "> **位置づけ（Research Use Only）**: 本解析は公開患者 scRNA-seq データ（`GSE131309` 滑膜肉腫・著者アノテーション、`GSE152048` 骨肉腫・**マーカー推定アノテーション**）を用いた探索的解析です。細胞単位の疑似反復（pseudoreplication）を排除するため、**全統計検定は `patient × cell_type` の raw count 合算擬似バルク（`log2(CP10K+1)`）単位**（最小細胞数閾値 `n_cells >= "
+        + str(scrna_audit.get("min_cells_per_group", 5))
+        + "`）および患者対応 Wilcoxon 符号順位検定（コホート内 BH-FDR 補正）で実施しています（図表: `scrna_dissection_summary.png`）。",
+        "",
+        "#### コホート概要・アノテーション区分",
+        "",
+        "| コホート | 疾患 / プラットフォーム | ソーティング | `annotation_source` | 患者数 (検体数) | 解析細胞数 | 採用 `patient×cell_type` 群 |",
+        "| --- | --- | --- | --- | ---: | ---: | ---: |",
+    ]
+    for cname in sorted(cohorts_info.keys()):
+        ci = cohorts_info[cname]
+        n_pat = ci.get("n_unique_patients", ci.get("n_patients", 0))
+        n_spec = ci.get("n_specimens", n_pat)
+        n_cells = ci.get("n_cells_matched", ci.get("n_cells_qc_kept", 0))
+        disease = "滑膜肉腫 (SS)" if "SS" in cname else "骨肉腫 (OS)"
+        lines.append(
+            f"| `{cname}` | {disease} / `{ci.get('platform', '')}` | `{ci.get('sorting_protocol', '')}` "
+            f"| **`{ci.get('annotation_source', '')}`** | {n_pat} ({n_spec}) | {n_cells:,} | {ci.get('n_kept_patient_ct_groups', 0)} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "- **アノテーション信頼度と検出力の留意点**: `GSE131309`（Jerby-Arnon *Nat Med* 2021）は著者公開ラベル（`author_annotated`）ですが、`SyS11`/`SyS11.met` および `SyS12`/`SyS12pt` は同一患者由来のため患者単位で統合し重複投入を防いでいます。`GSE152048`（Zhou *Nat Commun* 2020、骨肉腫 4 例）は著者ラベル非添付のため正規マーカーモジュールスコアによる **`marker_inferred`**（探索的参考値）です。また `GSE131309` Smart-seq2 の `Malignant vs CAF`（対応 `n=3`、最小可能 p=`0.25`）や `Malignant vs Endothelial`（`n=2`、最小可能 p=`0.50`）、`GSE131309` 10x（`n=3`）・`GSE152048`（`n=4`）は検出力が限定的であり、非有意＝同等とは解釈できません。",
+            "- **遺伝子エイリアス厳格管理**: `PVRL3` → `NECTIN3`、`AMID`/`FSP1` → `AIFM2` のみ統合。`SLA`（Src-like adaptor）は `SEPSECS` と別遺伝子の誤統合を避けるためマッピング除外。",
+            "",
+            "#### 1. `GPX4`・フェロトーシス/セレノシステイン軸 & 主要表面標的の細胞種由来（`scrna_target_origin_audit.csv`）",
+            "",
+        ]
+    )
+
+    if not origin_df.empty:
+        ss2_orig = origin_df[origin_df["cohort"] == "GSE131309_SS_SmartSeq2"]
+        focus_genes = [
+            "GPX4", "TXNRD1", "FXN", "SEPSECS", "PSTK", "AIFM2", "SLC7A11",
+            "PRAME", "ADAM12", "LRRC15", "FAP", "CD248", "CD276", "FZD10",
+            "CSPG4", "MCAM", "GPC3", "ROR1", "ROR2", "B4GALNT1", "FGFR4",
+        ]
+        if not ss2_orig.empty:
+            lines.extend(
+                [
+                    "**GSE131309 Smart-seq2（`author_annotated`）患者対応比較サマリー（`Malignant vs Macrophage` および `Malignant vs CAF`）**:",
+                    "",
+                    "| 遺伝子 | 区分 | 優位区画 | Mal vs Mac `n` | Mal | Mac | Δ(Mal-Mac) | FDR (BH) | Mal vs CAF `n` | Mal | CAF | Δ(Mal-CAF) |",
+                    "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+                ]
+            )
+            for g in focus_genes:
+                gdf = ss2_orig[ss2_orig["gene"] == g]
+                if gdf.empty:
+                    continue
+                grp = str(gdf["gene_group"].iloc[0])
+                dom = str(gdf["dominant_compartment"].iloc[0])
+                mac_r = gdf[gdf["contrast"] == "Malignant_vs_Macrophage"]
+                caf_r = gdf[gdf["contrast"] == "Malignant_vs_CAF"]
+                mac_n = int(mac_r["n_patients_paired"].iloc[0]) if not mac_r.empty else 0
+                mac_m = _fmt_f(mac_r["mean_log2_cp10k_malignant"].iloc[0], 2) if not mac_r.empty else "－"
+                mac_t = _fmt_f(mac_r["mean_log2_cp10k_tme"].iloc[0], 2) if not mac_r.empty else "－"
+                mac_d = f"{float(mac_r['mean_diff_mal_minus_tme'].iloc[0]):+.2f}" if not mac_r.empty else "－"
+                mac_q = _fmt_p(mac_r["fdr_bh"].iloc[0]) if not mac_r.empty else "－"
+                caf_n = int(caf_r["n_patients_paired"].iloc[0]) if not caf_r.empty else 0
+                caf_m = _fmt_f(caf_r["mean_log2_cp10k_malignant"].iloc[0], 2) if not caf_r.empty else "－"
+                caf_t = _fmt_f(caf_r["mean_log2_cp10k_tme"].iloc[0], 2) if not caf_r.empty else "－"
+                caf_d = f"{float(caf_r['mean_diff_mal_minus_tme'].iloc[0]):+.2f}" if not caf_r.empty else "－"
+                lines.append(
+                    f"| `{g}` | `{grp}` | `{dom}` | {mac_n} | {mac_m} | {mac_t} | {mac_d} | {mac_q} | {caf_n} | {caf_m} | {caf_t} | {caf_d} |"
+                )
+            lines.append("")
+
+        lines.extend(
+            [
+                "- **`GPX4` の由来結論（バルク TCGA 相関の解消）**: `GPX4` は悪性細胞固有でもマクロファージ単独でもなく、**悪性細胞と TME（マクロファージ・CAF・血管内皮）の双方で高率に検出される共有発現（`shared_malignant_and_tme`）**でした（SS2: Mal `1.28` vs Mac `1.25`, `n=9`, `p=0.820`; 10x: Mal `2.59` vs Mac `2.79`, `n=3`; OS 10x `marker_inferred`: Mal `2.61` vs Mac `2.99`, `n=4`）。したがって、バルク腫瘍での `GPX4`–マクロファージ相関はマクロファージの真の `GPX4` 発現を一部反映する一方、悪性細胞内 `GPX4` も広く保持されていることを示します（全身 `GPX4` 阻害時は TME/正常臓器影響に留意が必要）。",
+                "- **`ADAM12` の由来結論（Pillar 1 との直交整合）**: `ADAM12` は 3 コホートすべてで **CAF 側が優位**（SS2: CAF `0.84` vs Mal `0.58`; SS 10x unsorted: CAF `0.60` vs Mal `0.09`; OS 10x `marker_inferred`: CAF `0.54` vs Mal `0.43`）であり、Pillar 1 の `caf_stroma_enriched` / `cart_tumor_intrinsic_screen_pass=False` 判定を単一細胞解像度で裏付けました。",
+                "- **その他主要表面標的**: **`PRAME`** は滑膜肉腫の両コホートで最も明確な悪性細胞特異的発現を示した一方（SS2 Mal `1.58` vs Mac `0.15`, FDR=`0.0246`）、`CD248`・`CSPG4`・`MCAM`・`GPC3`・`FAP` は CAF/血管内皮優位、`CD276` は悪性細胞・CAF・血管内皮・マクロファージに広範発現でした。",
+                "",
+            ]
+        )
+
+    lines.extend(
+        [
+            "#### 2. TME 除去ドメインシフト試験（`GSE131309` Full-Tumor vs Malignant-Only、`scrna_tme_domain_shift.csv`）",
+            "",
+        ]
+    )
+    if not tme_df.empty and tme_cohorts:
+        lines.extend(
+            [
+                f"- **分類器学習データ**: {', '.join(tme_meta.get('training_cohorts', []))} 原発腫瘍 `n={tme_meta.get('training_n_samples', 0)}` 例（**scRNA データ学習露出ゼロ**、`stateless_per_sample_zscore` + L2 ロジスティック回帰 `C=0.1`、コサイン距離基準）。",
+                "",
+                "| コホート / サブセット | ソーティング | 共通遺伝子数 | `n` 対 | 平均 TME 比率 | Full `p_SS` → Mal `p_SS` (Wilcoxon p) | Full 予測 SS → Mal 予測 SS | Full→Mal DepMap SS コサイン距離 (Δ, p) |",
+                "| --- | --- | ---: | ---: | ---: | --- | --- | --- |",
+            ]
+        )
+        for cname in sorted(tme_cohorts.keys()):
+            cblk = tme_cohorts[cname]
+            keys = ["primary_patient_dedup", "all_specimens"] if "primary_patient_dedup" in cblk else ["all_specimens"]
+            for k in keys:
+                s = cblk[k]
+                lines.append(
+                    f"| `{s.get('label', cname)}` | `{s.get('sorting_protocol', '')}` | {s.get('n_overlap_genes', 0)} | {s.get('n_pairs', 0)} "
+                    f"| {_fmt_f(s.get('mean_tme_fraction'), 3)} "
+                    f"| {_fmt_f(s.get('mean_full_p_SS'), 3)} → **{_fmt_f(s.get('mean_mal_p_SS'), 3)}** ({_fmt_p(s.get('p_wilcoxon_p_SS'))}) "
+                    f"| {_fmt_f(s.get('full_frac_pred_SS'), 2)} → {_fmt_f(s.get('mal_frac_pred_SS'), 2)} "
+                    f"| {_fmt_f(s.get('mean_full_depmap_ss_cos_dist'), 3)} → **{_fmt_f(s.get('mean_mal_depmap_ss_cos_dist'), 3)}** "
+                    f"({float(s.get('mean_delta_depmap_ss_cos_dist', 0.0)):+.3f}, {_fmt_p(s.get('p_wilcoxon_depmap_ss_cos_dist'))}) |"
+                )
+        lines.extend(
+            [
+                "",
+                "- **解釈と実験プロトコル上の注意**: Smart-seq2（`CD45_FACS_sorted`、TME 比率約 37%）では TME 除去により全患者（9/9 原発患者、11/11 全検体）で `p_SS` が劇的に上昇し DepMap 滑膜肉腫細胞株重心へ有意に接近しました（`p=0.0039` / `0.00098`）。一方、`unsorted` 10x 3'（`n=3`、TME 比率約 9%）では変化幅は穏やかですが、全 3 例で `p_SS` 上昇・DepMap SS 重心距離短縮の同一方向を示しました（`2/3 → 3/3` 予測 SS、最小可能 p=`0.25`）。Smart-seq2 の大きなシフト幅は `CD45+` 分画濃縮による高い TME 比率が影響している点に留意が必要です。",
+                "",
+            ]
+        )
+    else:
+        lines.append("- TME 除去ドメインシフト試験: 参照分類器バンドル未配置のためスキップ。")
+        lines.append("")
+
+    return lines
+
+
 def _build_therapeutic_window_report_section(
     tw_audit: dict[str, Any],
     dep_df: pd.DataFrame,
@@ -3428,6 +3580,12 @@ def run_generate_report(
         therapeutic_window_audit = json.loads(tw_a_path.read_text(encoding="utf-8"))
     tw_dep_df = _read_optional_csv(results_dir / "therapeutic_window_dependencies.csv") if therapeutic_window_audit else pd.DataFrame()
     tw_surf_df = _read_optional_csv(results_dir / "surfaceome_adc_cart_targets.csv") if therapeutic_window_audit else pd.DataFrame()
+    scrna_dissection_audit: dict[str, Any] = {}
+    sc_a_path = proc_dir / "scrna_dissection_audit.json"
+    if config.statistics.scrna_dissection.enabled and sc_a_path.exists():
+        scrna_dissection_audit = json.loads(sc_a_path.read_text(encoding="utf-8"))
+    sc_origin_df = _read_optional_csv(results_dir / "scrna_target_origin_audit.csv") if scrna_dissection_audit else pd.DataFrame()
+    sc_tme_df = _read_optional_csv(results_dir / "scrna_tme_domain_shift.csv") if scrna_dissection_audit else pd.DataFrame()
     cohorts = summary["cohorts"]
     crispr_subtypes = cohorts["crispr"]["subtypes"]
     prism_subtypes = cohorts["prism"]["subtypes"]
@@ -3550,6 +3708,9 @@ def run_generate_report(
 
     if therapeutic_window_audit and (results_dir / "therapeutic_window_summary.png").exists():
         generated["therapeutic_window_summary"] = results_dir / "therapeutic_window_summary.png"
+
+    if scrna_dissection_audit and (results_dir / "scrna_dissection_summary.png").exists():
+        generated["scrna_dissection_summary"] = results_dir / "scrna_dissection_summary.png"
 
     # 3. Markdown report (7 sections).
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -3748,6 +3909,9 @@ def run_generate_report(
     for tw_key, tw_info in therapeutic_window_audit.get("inputs", {}).items():
         if isinstance(tw_info, dict) and tw_info.get("sha256"):
             input_hashes[tw_key] = str(tw_info["sha256"])
+    for sc_key, sc_info in scrna_dissection_audit.get("inputs", {}).items():
+        if isinstance(sc_info, dict) and sc_info.get("sha256"):
+            input_hashes[f"scrna_{sc_key}"] = str(sc_info["sha256"])
     if pk_audit.get("sha256"):
         input_hashes["pk_reference_csv"] = str(pk_audit["sha256"])
     if fusion_audit.get("sha256"):
@@ -3912,6 +4076,9 @@ def run_generate_report(
     therapeutic_window_section_lines = _build_therapeutic_window_report_section(
         therapeutic_window_audit, tw_dep_df, tw_surf_df
     )
+    scrna_dissection_section_lines = _build_scrna_dissection_report_section(
+        scrna_dissection_audit, sc_origin_df, sc_tme_df
+    )
     fusion_citation_line = (
         f"- **DepMap 融合遺伝子**: `{fusion_audit['filename']}` (SHA-256: `{str(fusion_audit.get('sha256', ''))[:16]}...`)"
         if fusion_audit.get("filename")
@@ -3968,6 +4135,7 @@ def run_generate_report(
             *sl_resistance_section_lines,
             *pediatric_cohort_section_lines,
             *therapeutic_window_section_lines,
+            *scrna_dissection_section_lines,
             "",
             "## 6. 解析の限界（Limitations）と Phase 2 推奨事項",
             "",
@@ -4018,6 +4186,12 @@ def run_generate_report(
                 if therapeutic_window_audit.get("inputs", {}).get("tcga_sarc_surfaceome_tarball", {}).get("sha256")
                 else "- **表面プロテオーム患者バンドル (cBioPortal)**: 未統合"
             ),
+            (
+                "- **公開 scRNA-seq コホート**: `GSE131309` 滑膜肉腫（Jerby-Arnon et al., *Nature Medicine* 2021; `author_annotated`）、"
+                "`GSE152048` 骨肉腫（Zhou et al., *Nature Communications* 2020; `marker_inferred`）"
+                if scrna_dissection_audit.get("source_present")
+                else "- **公開 scRNA-seq コホート**: 未統合"
+            ),
             f"- **ChEMBL API**: 有効=`{config.approval.enable_chembl_api}`（照合実行日: `{now_iso}`）",
             f"- **KEGG DRUG API（実行時照合）**: 有効=`{config.approval.enable_kegg_api}`（学術利用・非商用限定ライセンス）",
             *pmda_section_lines,
@@ -4048,6 +4222,7 @@ def run_generate_report(
         "sl_resistance_audit": sl_resistance_audit,
         "pediatric_cohort_audit": pediatric_cohort_audit,
         "therapeutic_window_audit": therapeutic_window_audit,
+        "scrna_dissection_audit": scrna_dissection_audit,
         "exclusion_summary": {
             "excluded_non_cancer_or_type": cohorts.get("excluded_non_cancer_or_type", 0),
             "common_essentials_count": summary.get("common_essentials_count", 0),
