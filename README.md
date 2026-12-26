@@ -14,7 +14,7 @@ DepMap および PRISM 公開オミクスデータセットを用い、ヒト肉
 1. **肉腫特異的治療標的遺伝子（脆弱性）**: 非肉腫固形がんに対する選択性が高く、共通必須遺伝子を除外した CRISPR Chronos 依存遺伝子。
 2. **ドラッグ・リポジショニング候補（承認済み既存薬最優先）**: FDA / 日本（PMDA）承認済みかつ撤退薬（`Withdrawn`）を除外した既存薬を中心に、標的裏付け（`target_match` + MoA 方向性）と臨床転用区分（国内承認済み適応外 / FDA承認・国内未承認 / 既知標準薬）で優先順位付け。
 
-実データ解析の統合サマリーは [docs/executive_summary_ja.md](docs/executive_summary_ja.md)（日本語）/ [docs/executive_summary_en.md](docs/executive_summary_en.md)（English）、前臨床ウェット検証プロトコル案は [docs/wet_lab_validation_protocol_ja.md](docs/wet_lab_validation_protocol_ja.md) / [docs/wet_lab_validation_protocol_en.md](docs/wet_lab_validation_protocol_en.md)、引用情報は [CITATION.cff](CITATION.cff)、設計・仕様の詳細は [docs/sarcoma_drug_discovery_spec.md](docs/sarcoma_drug_discovery_spec.md) を参照してください。
+実データ解析の統合サマリーは [docs/executive_summary_ja.md](docs/executive_summary_ja.md)（日本語）/ [docs/executive_summary_en.md](docs/executive_summary_en.md)（English）、プレプリント原稿ドラフト・想定査読 Q&A は [docs/manuscript/sarcoma_integrative_preprint.md](docs/manuscript/sarcoma_integrative_preprint.md) / [docs/manuscript/reviewer_qa_and_limitations.md](docs/manuscript/reviewer_qa_and_limitations.md)、前臨床ウェット検証プロトコル案は [docs/wet_lab_validation_protocol_ja.md](docs/wet_lab_validation_protocol_ja.md) / [docs/wet_lab_validation_protocol_en.md](docs/wet_lab_validation_protocol_en.md)、引用情報は [CITATION.cff](CITATION.cff)、設計・仕様の詳細は [docs/sarcoma_drug_discovery_spec.md](docs/sarcoma_drug_discovery_spec.md) を参照してください。
 
 ## 関連4リポジトリ・ポートフォリオ
 
